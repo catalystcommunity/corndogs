@@ -52,6 +52,7 @@ jobs:
       IMAGE_PATH: "public/catalystcommunity/corndogs"
       REGISTRY_USER: "${secret:catalystcommunity/registry:user}"
       REGISTRY_PASSWORD: "${secret:catalystcommunity/registry:password}"
+      VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/corndogs/release:git}"
       GITHUB_PAT: "${secret:catalystcommunity/ci:githubpat}"
 
   corndogs-release-helm:
@@ -67,5 +68,6 @@ jobs:
     environment:
       CORNDOGS_JOB: release-helm
       CHARTS_REPO: "catalystcommunity/charts"
+      VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/corndogs/release:git}"
       GITHUB_PAT: "${secret:catalystcommunity/ci:githubpat}"
-      CHARTS_GITHUB_PAT: "${secret:catalystcommunity/ci:githubpat}"
+      CHARTS_VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/corndogs/charts-publisher:git}"
