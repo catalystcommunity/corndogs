@@ -634,14 +634,58 @@ def _probe_github(repository: str) -> None:
     log_stdout(f"GitHub token can push to {repository}")
 
 
+def _configure_native_writer(checkout: Path, repository: str, variable: str) -> None:
+    """Give Git the credential for this checkout only."""
+    url = f"https://vcsstar.catalystsquad.com/{repository}.git"
+    if not os.environ.get(variable):
+        raise RuntimeError(f"Missing {variable}")
+    for flags in ([], ["--push"]):
+        origin = subprocess.check_output(
+            ["git", "remote", "get-url", *flags, "--all", "origin"], cwd=checkout, text=True,
+        )
+        if origin.splitlines() != [url]:
+            raise RuntimeError(f"Expected the VCSStar origin for {repository}")
+    helper = f"""!f() {{ if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "${variable}"; fi; }}; f"""
+    for args in (
+        ["user.name", "catalystcommunityci"],
+        ["user.email", "ci@catalystcommunity.org"],
+        ["credential.useHttpPath", "true"],
+        ["http.followRedirects", "false"],
+        ["--replace-all", f"credential.{url}.helper", ""],
+        ["--add", f"credential.{url}.helper", helper],
+    ):
+        subprocess.run(["git", "config", "--local", *args], cwd=checkout, check=True)
+
+
+def _wait_for_github_tag(repository: str, tag: str) -> None:
+    ref = f"refs/tags/{tag}"
+    def read(host: str) -> list[str]:
+        return subprocess.check_output(
+            ["git", "ls-remote", "--refs", f"https://{host}/{repository}.git", ref],
+            text=True,
+        ).split()
+    native = read("vcsstar.catalystsquad.com")
+    if len(native) != 2 or native[1] != ref:
+        raise RuntimeError(f"Missing VCSStar tag {tag}")
+    deadline = time.monotonic() + 900
+    while True:
+        github = read("github.com")
+        if github == native:
+            return
+        if github or time.monotonic() >= deadline:
+            raise RuntimeError(f"GitHub does not have {tag} at the VCSStar commit")
+        time.sleep(15)
+
+
 def _configure_git(root: Path, repository: str) -> None:
-    token = _require("GITHUB_PAT")
-    _run(["git", "config", "user.name", "catalystcommunityci"], cwd=root)
-    _run(["git", "config", "user.email", "ci@catalystcommunity.org"], cwd=root)
-    _run(["git", "remote", "set-url", "origin",
-          f"https://x-access-token:{token}@github.com/{repository}.git"], cwd=root,
-         show="git remote set-url origin https://x-access-token:***@github.com/"
-              f"{repository}.git")
+    if repository != "catalystcommunity/corndogs":
+        raise RuntimeError("Expected the Corndogs repository")
+    if os.environ.get("REACTORCIDE_CI_SOURCE_URL") != f"https://vcsstar.catalystsquad.com/{repository}.git":
+        raise RuntimeError("Expected trusted Corndogs CI on VCSStar")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if head != _require("REACTORCIDE_SHA"):
+        raise RuntimeError("Unexpected Corndogs release revision")
+    _configure_native_writer(root, repository, "VCSSTAR_GIT_TOKEN")
     _run(["git", "fetch", "--quiet", "--tags", "--force", "origin"], cwd=root)
 
 
@@ -818,6 +862,7 @@ def _commit_and_push_tag(root: Path, field: str, version: str, tag: str,
 
 def _create_github_release(repository: str, tag: str, *, notes: Optional[str] = None,
                            asset: Optional[Path] = None) -> None:
+    _wait_for_github_tag(repository, tag)
     body: dict = {"tag_name": tag, "name": tag}
     if notes is None:
         body["generate_release_notes"] = True
@@ -963,7 +1008,6 @@ def _release_helm(root: Path) -> None:
                f"(last chart {last}, appVersion {released_app})")
 
     _probe_github(repository)
-    _probe_github(charts_repo)
     _install_helm()
 
     _section(f"Set the chart version to {version}, tag, and push")
@@ -992,15 +1036,14 @@ def _push_to_charts_repo(charts_repo: str, package: Path, version: str) -> None:
     only.
     """
     _section(f"Push {package.name} to {charts_repo}")
-    token = _require("CHARTS_GITHUB_PAT")
+    if charts_repo != "catalystcommunity/charts":
+        raise RuntimeError("Expected the charts repository")
     clone = Path("/tmp/charts-repo")
     if clone.exists():
         shutil.rmtree(clone)
-    _run(["git", "clone", "--quiet", f"https://x-access-token:{token}@github.com/{charts_repo}.git",
-          clone], cwd=Path("/tmp"),
-         show=f"git clone https://x-access-token:***@github.com/{charts_repo}.git {clone}")
-    _run(["git", "config", "user.name", "catalystcommunityci"], cwd=clone)
-    _run(["git", "config", "user.email", "ci@catalystcommunity.org"], cwd=clone)
+    _run(["git", "clone", "--quiet", f"https://vcsstar.catalystsquad.com/{charts_repo}.git", clone],
+         cwd=Path("/tmp"))
+    _configure_native_writer(clone, charts_repo, "CHARTS_VCSSTAR_GIT_TOKEN")
     for attempt in range(1, PUSH_ATTEMPTS + 1):
         _run(["git", "fetch", "--quiet", "origin", "main"], cwd=clone)
         _run(["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"], cwd=clone)
