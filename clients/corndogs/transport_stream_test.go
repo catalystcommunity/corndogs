@@ -2,6 +2,7 @@ package corndogs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -179,5 +180,29 @@ func TestStreamTransportReconnect(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if _, err := tr.Call(context.Background(), "CorndogsService", "SubmitTask", []byte("b")); err != nil {
 		t.Fatalf("call after reconnect: %v", err)
+	}
+}
+
+func TestClusterRefusalClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status     int64
+		message    string
+		redirect   bool
+		notApplied bool
+	}{
+		{7, "not-leader leader=node:5080", true, true},
+		{6, "not-leader leader=node:5080", true, true},
+		{7, "no quorum", false, true},
+		{6, "commit timeout", false, false},
+		{6, "internal error mentioning not-leader", false, false},
+	} {
+		err := &TransportStatusError{Status: tc.status, Message: tc.message}
+		addr, redirect := redirectLeader(&ClientError{Err: err})
+		if redirect != tc.redirect || (redirect && addr != "node:5080") {
+			t.Errorf("%v: unexpected redirect (%q, %t)", err, addr, redirect)
+		}
+		if errors.Is(err, ErrNotApplied) != tc.notApplied || IsUncertain(err) == tc.notApplied {
+			t.Errorf("%v: unexpected retry classification", err)
+		}
 	}
 }

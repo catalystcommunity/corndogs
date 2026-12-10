@@ -54,7 +54,7 @@ func purgeExpiredReceipts() {
 	for {
 		n, err := store.AppStore.PurgeExpiredReceipts(ctx, time.Now().UnixNano(), receiptPurgeBatch)
 		if err != nil {
-			if !errors.Is(err, clustering.ErrNotLeader) && !isRedirect(err) {
+			if !errors.Is(err, clustering.ErrNotLeader) {
 				zlog.Warn().Err(err).Msg("receipt purge failed")
 			}
 			return
@@ -64,8 +64,4 @@ func purgeExpiredReceipts() {
 			return
 		}
 	}
-}
-
-func isRedirect(err error) bool {
-	return err != nil && len(err.Error()) >= 10 && err.Error()[:10] == "not-leader"
 }

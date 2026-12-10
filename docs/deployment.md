@@ -77,6 +77,12 @@ helm install corndogs ./helm_chart/chart \
 > (it calls Helm `fail`) if `replicaCount > 1` or autoscaling is enabled while
 > `storage.backend=file`. Use the postgres backend for multiple replicas.
 
+When you run the published image with the file backend, mount a writable
+volume and set `CORNDOGS_FILESTORE_DIR` to its path, for example `/data`.
+Give UID 65532 write and directory search permission on the mount. For a
+Kubernetes volume that supports group ownership, you can set
+`podSecurityContext.fsGroup=65532` in the chart values.
+
 Full details, durability modes, and the crash-safety guarantee:
 [storage-backends.md → file](./storage-backends.md#file-embedded).
 

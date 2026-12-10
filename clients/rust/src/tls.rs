@@ -74,7 +74,7 @@ impl TlsOptions {
 
     /// Loads the roots and builds the rustls client configuration. The
     /// transport does this one time, at connect. Each re-dial uses the result.
-    pub(crate) fn resolve(&self, addr: &str) -> Result<TlsSetup, ClientError> {
+    pub(crate) fn resolve(&self) -> Result<TlsSetup, ClientError> {
         let roots = match &self.roots {
             Roots::System => system_root_store()?,
             Roots::CaFile(path) => ca_file_root_store(path)?,
@@ -85,15 +85,9 @@ impl TlsOptions {
             .map_err(|e| tls_err(format!("protocol versions: {e}")))?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let name = match &self.server_name {
-            Some(n) => n.clone(),
-            None => host_of(addr).to_string(),
-        };
-        let server_name =
-            ServerName::try_from(name.clone()).map_err(|e| tls_err(format!("invalid server name {name:?}: {e}")))?;
         Ok(TlsSetup {
             config: Arc::new(config),
-            server_name,
+            server_name: self.server_name.clone(),
         })
     }
 }
@@ -101,14 +95,16 @@ impl TlsOptions {
 /// The resolved TLS state that a transport keeps for its lifetime.
 pub(crate) struct TlsSetup {
     config: Arc<ClientConfig>,
-    server_name: ServerName<'static>,
+    server_name: Option<String>,
 }
 
 impl TlsSetup {
     /// Makes a new client session for one connection.
-    pub(crate) fn connection(&self) -> Result<ClientConnection, ClientError> {
-        ClientConnection::new(self.config.clone(), self.server_name.clone())
-            .map_err(|e| tls_err(format!("new session: {e}")))
+    pub(crate) fn connection(&self, addr: &str) -> Result<ClientConnection, ClientError> {
+        let name = self.server_name.as_deref().unwrap_or_else(|| host_of(addr));
+        let server_name =
+            ServerName::try_from(name.to_owned()).map_err(|e| tls_err(format!("invalid server name {name:?}: {e}")))?;
+        ClientConnection::new(self.config.clone(), server_name).map_err(|e| tls_err(format!("new session: {e}")))
     }
 }
 

@@ -65,6 +65,7 @@ func (e *TransportStatusError) Error() string {
 const (
 	statusMalformedEnvelope  = 1
 	statusUnknownServiceOrOp = 2
+	statusInternal           = 6
 	statusUnavailable        = 7
 )
 
@@ -77,17 +78,17 @@ func (e *TransportStatusError) Is(target error) bool {
 	case ErrUnsupported:
 		return e.Status == statusUnknownServiceOrOp
 	case ErrNotApplied:
-		if _, ok := redirectLeader(e); ok {
-			return true
-		}
-		return e.Status == statusMalformedEnvelope || e.Status == statusUnavailable || e.Status == statusUnknownServiceOrOp
+		return e.Status == statusMalformedEnvelope || e.Status == statusUnavailable || e.Status == statusUnknownServiceOrOp || e.isLegacyRedirect()
 	case ErrOutcomeUncertain:
-		if _, ok := redirectLeader(e); ok {
-			return false
-		}
-		return e.Status != statusMalformedEnvelope && e.Status != statusUnavailable && e.Status != statusUnknownServiceOrOp
+		return !e.Is(ErrNotApplied)
 	}
 	return false
+}
+
+// Servers through 0.8.1 used status 6 for a follower refusal.
+func (e *TransportStatusError) isLegacyRedirect() bool {
+	_, redirect := e.redirectLeader()
+	return e.Status == statusInternal && redirect
 }
 
 // IsUncertain reports whether err means that the operation may have executed.

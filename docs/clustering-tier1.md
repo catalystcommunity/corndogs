@@ -81,8 +81,17 @@ The Go client can use multiple seed addresses:
 client := corndogs.NewCluster("host1:5080", "host2:5080", "host3:5080")
 ```
 
-The client retries a write only after a leader redirect or a connection
-failure. It does not retry a service error.
+For the Rust client, give `Transport::connect_with` a comma-separated list
+such as `"host1:5080,host2:5080,host3:5080"`. The client keeps one connection
+and follows the leader address in a redirect. If a node is unavailable, it
+tries the next seed.
+
+Both clients can send a request again after a follower refuses it. If the
+reply is lost, the cluster clients can send the same keyed or guarded request
+again. They return an uncertain outcome for a legacy write.
+
+The timeout sweep (`CleanUpTimedOut`) is a leader-only write. Configure the
+sweeper to follow the leader so it can release expired leases after an election.
 
 ## Operations
 
@@ -94,7 +103,8 @@ The cluster uses these network surfaces:
 | `CORNDOGS_CLUSTER_LISTEN` | Cluster protocol over TCP | Election, replication, and topology updates |
 | `CORNDOGS_HTTP_LISTEN` | HTTP | `/healthz` and optional `/metrics` |
 
-When Prometheus is enabled, inspect these metrics:
+Set `PROMETHEUS_ENABLED=true` on each node to serve `/metrics` at
+`CORNDOGS_HTTP_LISTEN`. The default is `false`. Inspect these metrics:
 
 - `corndogs_cluster_is_leader`
 - `corndogs_cluster_epoch`

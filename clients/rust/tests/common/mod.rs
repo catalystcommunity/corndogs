@@ -74,6 +74,18 @@ pub fn reply(id: u64, payload: Option<&[u8]>) -> Vec<u8> {
     out
 }
 
+pub fn status_reply(id: u64, status: u64, message: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    head(5, 3, &mut out);
+    text(&mut out, "id");
+    head(0, id, &mut out);
+    text(&mut out, "status");
+    head(0, status, &mut out);
+    text(&mut out, "error");
+    text(&mut out, message);
+    out
+}
+
 /// Parsed request envelope fields that the tests use.
 #[derive(Debug, Default)]
 pub struct Request {

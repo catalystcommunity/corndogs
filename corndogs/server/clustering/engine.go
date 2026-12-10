@@ -7,7 +7,7 @@ import (
 )
 
 // ErrNotLeader lets the RPC layer return a leader redirect.
-var ErrNotLeader = errors.New("clustering: not the leader")
+var ErrNotLeader = errors.New("not-leader")
 
 // ErrCommitTimeout means that the write was applied on the leader but did not
 // reach the required followers in time. Its outcome is uncertain: the write can

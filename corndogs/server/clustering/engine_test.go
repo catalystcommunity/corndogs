@@ -86,7 +86,11 @@ func TestLiveClusterOverTCP(t *testing.T) {
 			break
 		}
 	}
-	require.ErrorIs(t, nodes[follower].engine.Propose(func() error { return nil }), ErrNotLeader, "follower must refuse writes")
+	f := nodes[follower]
+	store := NewClusteredStore(f.store, f.engine, f.tr, nil)
+	_, err := store.CleanUpTimedOut(ctxBg(), &api.CleanUpTimedOutRequest{})
+	require.ErrorIs(t, err, ErrNotLeader)
+	require.EqualError(t, err, "not-leader leader=http://rpc/"+leaderID)
 
 	// 4) Kill the leader → a survivor takes over and accepts writes.
 	nodes[leaderID].engine.Stop()

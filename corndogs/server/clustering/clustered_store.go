@@ -55,7 +55,7 @@ func (c *ClusteredStore) propose(fn func() error) error {
 		if c.transport != nil {
 			addr = c.transport.CurrentLeaderRPCAddr()
 		}
-		return fmt.Errorf("not-leader leader=%s", addr)
+		return fmt.Errorf("%w leader=%s", ErrNotLeader, addr)
 	}
 	return err
 }

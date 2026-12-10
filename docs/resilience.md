@@ -169,7 +169,7 @@ A ServiceError is final. Do not retry it as a transport failure.
 
 | Outcome | Client behavior |
 | --- | --- |
-| Leader redirect (`not-leader leader=...`) | Follow it within the request deadline |
+| Leader redirect (status 7, `not-leader leader=...`) | Follow it within the request deadline |
 | Connection failed before the request was sent | Retry within the attempt budget |
 | Transport status 7: no write quorum, not applied | Retry within the attempt budget |
 | Legacy mutation sent, reply lost or status 6 | Return an uncertain outcome; do not send it again |
