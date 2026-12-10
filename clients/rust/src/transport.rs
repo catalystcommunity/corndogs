@@ -288,7 +288,44 @@ impl ConnectOptions {
 
 // --- connection state -------------------------------------------------------
 
+enum AttemptError {
+    Redirect(String, ClientError),
+    Unavailable(ClientError),
+    Uncertain(ClientError),
+    Final(ClientError),
+}
+
+fn replay_safe(op: &str) -> bool {
+    matches!(
+        op,
+        OP_PING
+            | "GetTaskStateByID"
+            | "GetQueues"
+            | "GetQueueTaskCounts"
+            | "GetTaskStateCounts"
+            | "GetQueueAndStateCounts"
+            | "GetServerInfo"
+            | "LookupSubmission"
+            | "LookupOperation"
+            | "GetGuardedTask"
+            | "SubmitKeyedTask"
+            | "ClaimGuardedTask"
+            | "ClaimGuardedTaskGroup"
+            | "UpdateGuardedTask"
+            | "CompleteGuardedTask"
+            | "CancelGuardedTask"
+    )
+}
+
+fn dial_addr(addr: &str) -> &str {
+    let addr = addr.trim();
+    let addr = addr.split_once("://").map_or(addr, |(_, host)| host);
+    addr.split('/').next().unwrap_or_default()
+}
+
 struct ConnState {
+    target: String,
+    next_seed: usize,
     stream: Option<Conn>,
     next_id: u64,
 }
@@ -336,7 +373,7 @@ impl HeartbeatHandle {
 }
 
 struct TransportInner {
-    addr: String,
+    seeds: Vec<String>,
     connect_timeout: Duration,
     io_timeout: Option<Duration>,
     #[cfg(feature = "tls")]
@@ -349,21 +386,17 @@ impl TransportInner {
     /// Dials a new connection (and does the TLS handshake if TLS is on). The
     /// connect timeout limits the dial. `call_deadline`, if set, also limits
     /// it.
-    fn dial(&self, call_deadline: Option<Instant>) -> Result<Conn, ClientError> {
+    fn dial(&self, target: &str, call_deadline: Option<Instant>) -> Result<Conn, ClientError> {
         let mut deadline = Instant::now() + self.connect_timeout;
         if let Some(cd) = call_deadline {
             deadline = deadline.min(cd);
         }
-        let addrs: Vec<_> = self
-            .addr
+        let addrs: Vec<_> = target
             .to_socket_addrs()
-            .map_err(|e| ClientError::Transport(format!("corndogs: resolve {}: {e}", self.addr)))?
+            .map_err(|e| ClientError::Transport(format!("corndogs: resolve {}: {e}", target)))?
             .collect();
         if addrs.is_empty() {
-            return Err(ClientError::Transport(format!(
-                "corndogs: no address for {}",
-                self.addr
-            )));
+            return Err(ClientError::Transport(format!("corndogs: no address for {}", target)));
         }
 
         let mut last_err: Option<io::Error> = None;
@@ -386,7 +419,7 @@ impl TransportInner {
             Some(s) => s,
             None => {
                 let e = last_err.unwrap_or_else(timed_out);
-                return Err(ClientError::Transport(format!("corndogs: connect {}: {e}", self.addr)));
+                return Err(ClientError::Transport(format!("corndogs: connect {}: {e}", target)));
             }
         };
         tcp.set_nodelay(true).ok();
@@ -394,7 +427,7 @@ impl TransportInner {
 
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
-            return self.handshake(tls, sock, deadline);
+            return self.handshake(tls, target, sock, deadline);
         }
         Ok(Conn::Plain(sock))
     }
@@ -403,12 +436,13 @@ impl TransportInner {
     fn handshake(
         &self,
         tls: &crate::tls::TlsSetup,
+        target: &str,
         mut sock: DeadlineStream,
         deadline: Instant,
     ) -> Result<Conn, ClientError> {
-        let err = |e: io::Error| ClientError::Transport(format!("corndogs: tls handshake with {}: {e}", self.addr));
+        let err = |e: io::Error| ClientError::Transport(format!("corndogs: tls handshake with {}: {e}", target));
         sock.set_deadline(Some(deadline)).map_err(err)?;
-        let mut stream = rustls::StreamOwned::new(tls.connection()?, sock);
+        let mut stream = rustls::StreamOwned::new(tls.connection(target)?, sock);
         while stream.conn.is_handshaking() {
             let (rd, wr) = stream.conn.complete_io(&mut stream.sock).map_err(err)?;
             if rd == 0 && wr == 0 && stream.conn.is_handshaking() {
@@ -429,46 +463,103 @@ impl TransportInner {
     /// drops the connection so the next call re-dials.
     fn call_reply(&self, service: &str, op: &str, req: &[u8]) -> Result<WireReply, ClientError> {
         let mut state = self.state.lock().unwrap();
-        let deadline = self.io_timeout.map(|t| Instant::now() + t);
-        if state.stream.is_none() {
-            state.stream = Some(self.dial(deadline)?);
-        }
+        let started = Instant::now();
+        let deadline = self.io_timeout.map(|t| started + t);
+        // Receipts live for at least one minute. Limit all automatic retries
+        // even when the caller sets a longer deadline or disables it.
+        let retry_limit = started + Duration::from_secs(30);
+        let retry_deadline = deadline.unwrap_or(retry_limit).min(retry_limit);
         state.next_id += 1;
         let id = state.next_id;
         let env = encode_request(id, service, op, req);
-
-        let outcome: io::Result<Vec<u8>> = (|| {
-            let stream = state.stream.as_mut().expect("dialed above");
-            stream.set_deadline(deadline)?;
-            write_frame(stream, &env)?;
-            read_frame(stream)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "corndogs: connection closed"))
-        })();
-
-        let frame = match outcome {
-            Ok(frame) => frame,
-            Err(e) => {
-                // The request may have reached the server. The call is not
-                // sent again: a legacy mutation could run twice.
-                state.stream = None; // torn down; the next call re-dials
-                if e.kind() == io::ErrorKind::TimedOut {
-                    let limit = self.io_timeout.unwrap_or_default();
-                    return Err(ClientError::Transport(format!(
-                        "corndogs: outcome uncertain: {service}/{op} timed out after {limit:?}"
-                    )));
+        let mut uncertain = None;
+        let mut cluster = self.seeds.len() > 1 || state.target != self.seeds[0];
+        let attempts = self.seeds.len() + 5;
+        for attempt in 1..=attempts {
+            let limit = if attempt == 1 { deadline } else { Some(retry_deadline) };
+            let failure = match self.call_once(&mut state, limit, id, &env) {
+                Ok(reply) => return Ok(reply),
+                Err(failure) => failure,
+            };
+            let (err, redirect) = match failure {
+                AttemptError::Final(err) => return Err(err),
+                AttemptError::Redirect(addr, err) => {
+                    cluster = true;
+                    (err, Some(addr))
                 }
-                return Err(ClientError::Transport(format!("corndogs: outcome uncertain: {e}")));
+                AttemptError::Unavailable(err) => (err, None),
+                AttemptError::Uncertain(err) => {
+                    if !cluster || service != CONTROL_SERVICE || !replay_safe(op) {
+                        self.rotate(&mut state);
+                        return Err(err);
+                    }
+                    uncertain = Some(err.clone());
+                    (err, None)
+                }
+            };
+            let known_leader = redirect.filter(|addr| !addr.is_empty() && addr != &state.target);
+            let backoff = known_leader.is_none();
+            if let Some(addr) = known_leader {
+                state.target = addr;
+                state.stream = None;
+            } else {
+                self.rotate(&mut state);
             }
-        };
+            if !cluster || attempt == attempts {
+                return Err(uncertain.unwrap_or(err));
+            }
+            let delay = if backoff {
+                Duration::from_millis(50 * attempt.min(10) as u64)
+            } else {
+                Duration::ZERO
+            };
+            if Instant::now() + delay >= retry_deadline {
+                return Err(uncertain.unwrap_or(err));
+            }
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+        }
+        unreachable!("the final attempt always returns")
+    }
 
-        let val = match decode_cbor(&frame).and_then(|v| check_id(&v, id).map(|()| v)) {
-            Ok(v) => v,
-            Err(e) => {
-                state.stream = None; // unknown stream state; the next call re-dials
-                return Err(ClientError::Transport(format!("corndogs: bad response envelope: {e}")));
-            }
-        };
-        drop(state);
+    fn rotate(&self, state: &mut ConnState) {
+        state.stream = None;
+        if self.seeds[state.next_seed] == state.target {
+            state.next_seed = (state.next_seed + 1) % self.seeds.len();
+        }
+        state.target = self.seeds[state.next_seed].clone();
+        state.next_seed = (state.next_seed + 1) % self.seeds.len();
+    }
+
+    fn call_once(
+        &self,
+        state: &mut ConnState,
+        deadline: Option<Instant>,
+        id: u64,
+        env: &[u8],
+    ) -> Result<WireReply, AttemptError> {
+        if state.stream.is_none() {
+            state.stream = Some(self.dial(&state.target, deadline).map_err(AttemptError::Unavailable)?);
+        }
+        let stream = state.stream.as_mut().unwrap();
+        let response = (|| {
+            stream.set_deadline(deadline)?;
+            write_frame(stream, env)?;
+            read_frame(stream)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"))
+        })();
+        let frame = response.map_err(|e| {
+            state.stream = None;
+            AttemptError::Uncertain(ClientError::Transport(format!("corndogs: outcome uncertain: {e}")))
+        })?;
+        let val = decode_cbor(&frame)
+            .and_then(|v| check_id(&v, id).map(|()| v))
+            .map_err(|e| {
+                state.stream = None;
+                AttemptError::Uncertain(ClientError::Transport(format!(
+                    "corndogs: outcome uncertain: bad response envelope: {e}"
+                )))
+            })?;
         parse_response(&val)
     }
 
@@ -523,28 +614,43 @@ impl Transport {
         Self::connect_options(addr, ConnectOptions::new().tls(tls))
     }
 
-    /// Dials `addr` with all settings in `opts`.
+    /// Dials a server or a comma-separated list of cluster seeds with the settings in `opts`.
     pub fn connect_options(addr: impl Into<String>, opts: ConnectOptions) -> Result<Self, ClientError> {
-        let addr = addr.into();
+        let seeds: Vec<_> = addr.into().split(',').map(dial_addr).map(str::to_owned).collect();
+        if seeds.iter().any(String::is_empty) {
+            return Err(ClientError::Transport("corndogs: empty seed address".into()));
+        }
         #[cfg(feature = "tls")]
         let tls = match &opts.tls {
-            Some(t) => Some(t.resolve(&addr)?),
+            Some(t) => Some(t.resolve()?),
             None => None,
         };
         let inner = TransportInner {
-            addr,
             connect_timeout: opts.connect_timeout,
             io_timeout: opts.io_timeout,
             #[cfg(feature = "tls")]
             tls,
             state: Mutex::new(ConnState {
+                target: seeds[0].clone(),
+                next_seed: 1 % seeds.len(),
                 stream: None,
                 next_id: 0,
             }),
             hb_stop: Mutex::new(None),
+            seeds,
         };
-        let stream = inner.dial(None)?;
-        inner.state.lock().unwrap().stream = Some(stream);
+        let mut state = inner.state.lock().unwrap();
+        for attempt in 1..=inner.seeds.len() {
+            match inner.dial(&state.target, None) {
+                Ok(stream) => {
+                    state.stream = Some(stream);
+                    break;
+                }
+                Err(err) if attempt == inner.seeds.len() => return Err(err),
+                Err(_) => inner.rotate(&mut state),
+            }
+        }
+        drop(state);
         Ok(Transport(Arc::new(inner)))
     }
 
@@ -623,7 +729,7 @@ impl crate::client::Transport for Transport {
 impl std::fmt::Debug for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("Transport");
-        d.field("addr", &self.0.addr)
+        d.field("seeds", &self.0.seeds)
             .field("connect_timeout", &self.0.connect_timeout)
             .field("io_timeout", &self.0.io_timeout);
         #[cfg(feature = "tls")]
@@ -666,35 +772,58 @@ fn check_id(val: &CsilCborValue, expected: u64) -> Result<(), String> {
     }
 }
 
-fn parse_response(val: &CsilCborValue) -> Result<WireReply, ClientError> {
+fn parse_response(val: &CsilCborValue) -> Result<WireReply, AttemptError> {
     if let Some(status) = map_get(val, "status").and_then(as_i64) {
         if status != 0 {
             let msg = map_get(val, "error").and_then(as_text).unwrap_or_default();
-            return Err(ClientError::Transport(format!(
-                "corndogs: transport status {status}: {msg}"
-            )));
+            let err = ClientError::Transport(format!("corndogs: transport status {status}: {msg}"));
+            if matches!(status, 6 | 7) {
+                if let Some(addr) = msg.strip_prefix("not-leader leader=") {
+                    return Err(AttemptError::Redirect(dial_addr(addr).to_owned(), err));
+                }
+            }
+            return Err(match status {
+                7 => AttemptError::Unavailable(err),
+                6 => AttemptError::Uncertain(err),
+                _ => AttemptError::Final(err),
+            });
         }
     }
 
     let variant = map_get(val, "variant").and_then(as_text);
     let payload = match map_get(val, "payload") {
-        None => return Ok(WireReply { variant, payload: Vec::new() }), // control replies (e.g. $pong) may carry no payload
+        None => {
+            return Ok(WireReply {
+                variant,
+                payload: Vec::new(),
+            })
+        } // control replies (e.g. $pong) may carry no payload
         Some(p) => p,
     };
     let inner = match payload {
         CsilCborValue::Tag(_, boxed) => as_bytes(boxed),
         other => as_bytes(other),
     }
-    .ok_or_else(|| ClientError::Transport("corndogs: response payload is not a byte string".to_string()))?;
+    .ok_or_else(|| {
+        AttemptError::Final(ClientError::Transport(
+            "corndogs: response payload is not a byte string".into(),
+        ))
+    })?;
 
-    Ok(WireReply { variant, payload: inner })
+    Ok(WireReply {
+        variant,
+        payload: inner,
+    })
 }
 
 fn reply_payload(reply: WireReply) -> Result<Vec<u8>, ClientError> {
     if reply.variant.as_deref() == Some("ServiceError") {
         let se = crate::decode_service_error(&reply.payload)
             .map_err(|_| ClientError::Transport("corndogs: undecodable ServiceError payload".into()))?;
-        return Err(ClientError::Service { code: se.code as i64, message: se.message });
+        return Err(ClientError::Service {
+            code: se.code as i64,
+            message: se.message,
+        });
     }
     Ok(reply.payload)
 }

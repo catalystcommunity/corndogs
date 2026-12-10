@@ -56,6 +56,12 @@ let opts = ConnectOptions::new()
 let tr = Transport::connect_options("localhost:5080", opts).expect("connect");
 ```
 
+For a cluster, pass a comma-separated list of seed addresses, for example
+`"host1:5080,host2:5080,host3:5080"`. The transport follows leader redirects
+and keeps one connection. If a connection fails, it tries the next seed.
+After a lost reply, it can send the same read, keyed submission, or guarded
+operation again. It returns an uncertain outcome for a legacy write.
+
 ## Timeouts
 
 - The connect timeout limits the TCP connect. With TLS, it also limits the TLS

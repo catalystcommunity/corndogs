@@ -141,7 +141,7 @@ func dispatchRPC(ctx context.Context, routes map[string]rpcHandlerFunc, req *csi
 		// Status 7 (unavailable) means that the server did not apply the
 		// request, so a client can retry it. Status 6 (internal) makes no such
 		// promise: a client treats the outcome as uncertain.
-		if errors.Is(herr, clustering.ErrNoQuorum) {
+		if errors.Is(herr, clustering.ErrNoQuorum) || errors.Is(herr, clustering.ErrNotLeader) {
 			return csilrpc.Transport(csilrpc.StatusUnavailable, herr.Error())
 		}
 		return csilrpc.Transport(csilrpc.StatusInternal, herr.Error())

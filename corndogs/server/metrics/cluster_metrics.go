@@ -71,9 +71,10 @@ func StartClusterMetrics(engine *clustering.Engine) {
 			clusterAppliedLSN.WithLabelValues(id).Set(float64(s.AppliedLSN))
 			clusterCommittedLSN.WithLabelValues(id).Set(float64(s.CommittedLSN))
 			clusterAckCount.WithLabelValues(id).Set(float64(s.AckCount))
+			leaderChanges := clusterLeaderChng.WithLabelValues(id)
 			if s.LeaderID != "" && (!seenLeader || s.LeaderID != lastLeader) {
 				if seenLeader {
-					clusterLeaderChng.WithLabelValues(id).Inc()
+					leaderChanges.Inc()
 				}
 				lastLeader, seenLeader = s.LeaderID, true
 			}

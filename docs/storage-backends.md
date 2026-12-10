@@ -92,6 +92,11 @@ The migration uses atomic batches and can continue after a restart.
 | `CORNDOGS_FILESTORE_GROUP_MAX_BATCH` | `0` | Cap on writes coalesced per fsync in `group` mode (`0` = unbounded; self-limits to in-flight writers). |
 | `CORNDOGS_FILESTORE_GROUP_MAX_DELAY` | `0s` | Optional linger to widen group-commit batches, e.g. `200us`. |
 
+In the published image, the default directory resolves to `/corndogs-data`.
+UID 65532 cannot create this directory under `/`. Mount a volume, give UID
+65532 write and directory search permission, and set `CORNDOGS_FILESTORE_DIR`
+to the mount path. Give the same access to a separate audit volume if you use one.
+
 ### Durability modes (`CORNDOGS_FILESTORE_SYNC`)
 
 A write is "acked" once `SubmitTask`/etc. returns to the caller.

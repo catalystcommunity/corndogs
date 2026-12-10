@@ -14,7 +14,9 @@ package corndogs
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -69,10 +71,10 @@ func (t *ClusterTransport) transportFor(addr string) *StreamTransport {
 // operator configures a URL form ("tcp://host:5080" or "http://host:5080") we strip
 // the scheme (and any path) rather than fail every dial on it.
 func dialAddr(addr string) string {
-	if i := indexOf(addr, "://"); i >= 0 {
+	if i := strings.Index(addr, "://"); i >= 0 {
 		addr = addr[i+len("://"):]
 	}
-	if sl := indexOf(addr, "/"); sl >= 0 {
+	if sl := strings.Index(addr, "/"); sl >= 0 {
 		addr = addr[:sl]
 	}
 	return addr
@@ -162,18 +164,18 @@ func (t *ClusterTransport) Close() error {
 // redirectLeader detects a "not-leader leader=<addr>" redirect and extracts the
 // leader address (which may be empty if the follower didn't know it yet).
 func redirectLeader(err error) (string, bool) {
-	msg := err.Error()
-	if !contains(msg, "not-leader") {
+	var status *TransportStatusError
+	if !errors.As(err, &status) {
 		return "", false
 	}
-	if i := indexOf(msg, "leader="); i >= 0 {
-		rest := msg[i+len("leader="):]
-		if sp := indexAny(rest, " \"'"); sp >= 0 {
-			rest = rest[:sp]
-		}
-		return rest, true
+	return status.redirectLeader()
+}
+
+func (e *TransportStatusError) redirectLeader() (string, bool) {
+	if e.Status != statusUnavailable && e.Status != statusInternal {
+		return "", false
 	}
-	return "", true
+	return strings.CutPrefix(e.Message, "not-leader leader=")
 }
 
 // sleepBackoff waits before the next attempt. It returns false when ctx ends
@@ -189,26 +191,4 @@ func sleepBackoff(ctx context.Context, attempt int) bool {
 	case <-time.After(d):
 		return true
 	}
-}
-
-func contains(s, sub string) bool { return indexOf(s, sub) >= 0 }
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
-
-func indexAny(s, chars string) int {
-	for i := 0; i < len(s); i++ {
-		for j := 0; j < len(chars); j++ {
-			if s[i] == chars[j] {
-				return i
-			}
-		}
-	}
-	return -1
 }
