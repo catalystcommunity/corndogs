@@ -2,6 +2,7 @@ package filestore
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -135,6 +136,18 @@ func OpenReplLog(dir string, chunkMB int, fsync bool) (*ReplLog, error) {
 		// Empty final segment; lastLSN is the previous segment's end (or 0).
 		r.lastLSN = last - 1
 	}
+	// The epoch index reaches disk before the batch. Remove records for an
+	// uncommitted suffix before later appends can reuse those LSNs.
+	for i, e := range r.epochs {
+		if e.first > r.lastLSN {
+			r.epochs = r.epochs[:i]
+			if err := r.saveEpochs(); err != nil {
+				r.f.Close()
+				return nil, err
+			}
+			break
+		}
+	}
 	return r, nil
 }
 
@@ -194,6 +207,13 @@ func (r *ReplLog) loadEpochs() error {
 	if err != nil {
 		return err
 	}
+	// An interrupted index append may leave part of a number at EOF.
+	if end := bytes.LastIndexByte(data, '\n') + 1; end < len(data) {
+		if err := os.Truncate(filepath.Join(r.dir, epochsFile), int64(end)); err != nil {
+			return err
+		}
+		data = data[:end]
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		switch {
@@ -215,6 +235,19 @@ func (r *ReplLog) loadEpochs() error {
 		}
 	}
 	return nil
+}
+
+func (r *ReplLog) saveEpochs() error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "base %d %d\n", r.baseLSN, r.baseEp)
+	for _, e := range r.epochs {
+		fmt.Fprintf(&b, "%d %d\n", e.first, e.ep)
+	}
+	tmp := filepath.Join(r.dir, epochsFile+".tmp")
+	if err := os.WriteFile(tmp, []byte(b.String()), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(r.dir, epochsFile))
 }
 
 // appendEpochLine durably adds one line to the epoch index. Epoch changes are
@@ -246,16 +279,13 @@ func (r *ReplLog) epochAtLocked(lsn uint64) (uint64, bool) {
 	if lsn < r.baseLSN || lsn > r.lastLSN || lsn < r.firstLSNLocked() {
 		return 0, false
 	}
-	ep, found := uint64(0), false
+	// A batch in the same term as the installed snapshot has no epoch line.
+	ep := r.baseEp
 	for _, e := range r.epochs {
 		if e.first > lsn {
 			break
 		}
-		ep, found = e.ep, true
-	}
-	if !found {
-		// Batches written before the log recorded epochs have epoch 0.
-		return 0, true
+		ep = e.ep
 	}
 	return ep, true
 }
@@ -358,6 +388,9 @@ func (r *ReplLog) openSegment(firstLSN uint64) error {
 func (r *ReplLog) Append(b MutationBatch) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.f == nil {
+		return fmt.Errorf("repllog: no open segment")
+	}
 	if b.LSN != r.lastLSN+1 {
 		return fmt.Errorf("repllog: non-contiguous LSN %d (last %d)", b.LSN, r.lastLSN)
 	}
@@ -366,10 +399,11 @@ func (r *ReplLog) Append(b MutationBatch) error {
 		if err := r.w.Flush(); err != nil {
 			return err
 		}
-		_ = r.f.Close()
+		old := r.f
 		if err := r.openSegment(b.LSN); err != nil {
 			return err
 		}
+		_ = old.Close()
 	}
 	if cur, _ := r.epochAtLocked(r.lastLSN); b.Epoch != cur {
 		if err := r.appendEpochLine(fmt.Sprintf("%d %d", b.LSN, b.Epoch)); err != nil {
@@ -378,19 +412,22 @@ func (r *ReplLog) Append(b MutationBatch) error {
 		r.epochs = append(r.epochs, epochStart{first: b.LSN, ep: b.Epoch})
 	}
 	before := countingWriter{w: r.w}
-	if err := EncodeBatch(&before, b); err != nil {
+	err := EncodeBatch(&before, b)
+	if err == nil {
+		err = r.w.Flush()
+	}
+	if err == nil && r.fsync {
+		err = r.f.Sync()
+	}
+	if err != nil {
+		r.w.Reset(r.f)
+		if terr := r.f.Truncate(r.curBytes); terr != nil {
+			return fmt.Errorf("append: %v; truncate: %w", err, terr)
+		}
 		return err
 	}
 	r.curBytes += before.n
 	r.lastLSN = b.LSN
-	// Hand the frame to the operating system now, so a killed process cannot lose
-	// it or leave a partial frame from a half-flushed buffer.
-	if err := r.w.Flush(); err != nil {
-		return err
-	}
-	if r.fsync {
-		return r.f.Sync()
-	}
 	return nil
 }
 
@@ -426,6 +463,7 @@ func (r *ReplLog) ReadFrom(afterLSN uint64, fn func(MutationBatch) error) error 
 		}
 	}
 	dir := r.dir
+	baseEp := r.baseEp
 	epochs := append([]epochStart(nil), r.epochs...)
 	r.mu.Unlock()
 
@@ -434,6 +472,7 @@ func (r *ReplLog) ReadFrom(afterLSN uint64, fn func(MutationBatch) error) error 
 		return err
 	}
 	withEpoch := func(b MutationBatch) error {
+		b.Epoch = baseEp
 		for _, e := range epochs {
 			if e.first > b.LSN {
 				break
@@ -488,6 +527,10 @@ func replaySegment(path string, afterLSN uint64, fn func(MutationBatch) error) e
 func (r *ReplLog) Truncate(floorLSN uint64) error {
 	r.mu.Lock()
 	active := r.firstSeq
+	if r.firstSeg == active || floorLSN <= r.firstSeg {
+		r.mu.Unlock()
+		return nil
+	}
 	dir := r.dir
 	r.mu.Unlock()
 

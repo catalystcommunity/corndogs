@@ -1,6 +1,7 @@
 package clustering
 
 import (
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestLiveClusterOverTCP(t *testing.T) {
 	dir := t.TempDir()
 	ids := []string{"n1", "n2", "n3"}
 	// Cluster TCP addresses on distinct localhost ports.
-	addr := map[string]string{"n1": "127.0.0.1:57091", "n2": "127.0.0.1:57092", "n3": "127.0.0.1:57093"}
+	addr := reservePeerAddresses(t, ids)
 	nodes := map[string]*liveNode{}
 
 	for i, id := range ids {
@@ -138,4 +139,16 @@ func waitTCPLeader(t *testing.T, nodes map[string]*liveNode, ids []string, d tim
 	}
 	t.Fatal("no single leader elected in time")
 	return ""
+}
+
+func reservePeerAddresses(t *testing.T, ids []string) map[string]string {
+	t.Helper()
+	addr := map[string]string{}
+	for _, id := range ids {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer l.Close()
+		addr[id] = l.Addr().String()
+	}
+	return addr
 }

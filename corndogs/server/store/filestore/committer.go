@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -65,6 +66,7 @@ func (c *committer) submit(fn func(tx *bolt.Tx) error) error {
 }
 
 func (c *committer) run() {
+	defer logging.LogPanic()
 	for {
 		var first writeReq
 		select {

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 )
 
 // AuditEvent is one append-only record of a task mutation. The audit log is the
@@ -125,6 +127,7 @@ func (a *AuditLog) openSegment(seq int) error {
 }
 
 func (a *AuditLog) flushLoop() {
+	defer logging.LogPanic()
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {

@@ -188,3 +188,24 @@ func TestDecodeBatchRejectsFalseLengths(t *testing.T) {
 	_, err = DecodeBatch(bytes.NewReader(many.Bytes()))
 	require.Error(t, err)
 }
+
+func TestReplLogInheritsSnapshotEpoch(t *testing.T) {
+	dir := t.TempDir()
+	log, err := OpenReplLog(dir, 1, false)
+	require.NoError(t, err)
+	require.NoError(t, log.Reset(51, 17))
+	b := batchN(51)
+	b.Epoch = 17
+	require.NoError(t, log.Append(b))
+	require.NoError(t, log.Close())
+	log, err = OpenReplLog(dir, 1, false)
+	require.NoError(t, err)
+	defer log.Close()
+	require.Equal(t, b.Epoch, log.LastEpoch())
+	var replay []MutationBatch
+	require.NoError(t, log.ReadFrom(50, func(v MutationBatch) error {
+		replay = append(replay, v)
+		return nil
+	}))
+	require.Equal(t, []MutationBatch{b}, replay)
+}

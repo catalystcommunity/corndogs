@@ -224,6 +224,19 @@ func (n *Node) SetPosition(p Position) {
 	}
 }
 
+// WaitForLeader gives a restarted member one failure interval to hear a live
+// leader before it calls an election.
+func (n *Node) WaitForLeader() {
+	n.heardLeader = true
+	n.armStandTimer()
+}
+
+// ResyncOnBoot ignores the old local term while waiting for a replacement image.
+func (n *Node) ResyncOnBoot() {
+	n.appliedLSN, n.lastEpoch, n.epoch = 0, 0, 0
+	n.HoldJoining()
+}
+
 // HoldJoining keeps the node in RoleJoining, not eligible for election, until
 // MarkCaughtUp. Use it when the local data has no known replication position and
 // must be replaced from a leader snapshot.
@@ -323,7 +336,7 @@ func (n *Node) Tick(now int64) {
 }
 
 func (n *Node) broadcastHeartbeat() {
-	n.broadcast(Message{Type: MsgHeartbeat, Epoch: n.epoch, LSN: n.appliedLSN, Bid: n.winBid})
+	n.broadcast(Message{Type: MsgHeartbeat, Epoch: n.epoch, LSN: n.appliedLSN, LastEpoch: n.lastEpoch, Bid: n.winBid})
 }
 
 // startElection opens a new bid-collection round.
@@ -463,6 +476,15 @@ func (n *Node) handleBid(m Message) {
 	}
 }
 
+// A stale leader can have more batches from an older history. Its raw LSN
+// must not prevent the holder of newer history from standing after step-down.
+func (n *Node) observeHead(m Message) {
+	n.leaderHeadLSN = m.LSN
+	if m.LastEpoch != 0 && m.LastEpoch < n.lastEpoch {
+		n.leaderHeadLSN = n.appliedLSN
+	}
+}
+
 func (n *Node) handleHeartbeat(m Message) {
 	if m.Epoch < n.epoch {
 		// Stale leader (an older round). Ignore; our newer epoch supersedes it and
@@ -474,7 +496,7 @@ func (n *Node) handleHeartbeat(m Message) {
 		// Resolve deterministically by (bid, id); the loser steps down.
 		if m.Bid > n.winBid || (m.Bid == n.winBid && m.From > n.id) {
 			n.stepToFollower(m.Epoch, m.From)
-			n.leaderHeadLSN = m.LSN
+			n.observeHead(m)
 			n.lastHeard = n.now
 			n.send(n.ackMessage(m.From))
 		}
@@ -486,7 +508,7 @@ func (n *Node) handleHeartbeat(m Message) {
 	// leader simply follows — "if a leader is already present, stick with it."
 	n.epoch = m.Epoch
 	n.leaderID = m.From
-	n.leaderHeadLSN = m.LSN
+	n.observeHead(m)
 	n.lastHeard = n.now
 	n.heardLeader = true
 	if n.role == RoleJoining {
@@ -513,6 +535,18 @@ func (n *Node) handleHeartbeatAck(m Message) {
 	if m.AckLSN > n.ackedLSN[m.From] {
 		n.ackedLSN[m.From] = m.AckLSN
 	}
+}
+
+// ForgetAck removes a follower whose data must be replaced.
+func (n *Node) ForgetAck(id string) {
+	delete(n.ackedAt, id)
+	delete(n.ackedLSN, id)
+}
+
+// FollowerAck reports the position and tick of the most recent admitted ack.
+func (n *Node) FollowerAck(id string) (lsn uint64, at int64, ok bool) {
+	at, ok = n.ackedAt[id]
+	return n.ackedLSN[id], at, ok
 }
 
 // LiveFollowers returns the ids of followers that acked within FailureTimeout —

@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
@@ -23,6 +26,16 @@ var opsListenOn = config.GetEnvOrDefault("CORNDOGS_HTTP_LISTEN", ":8080")
 
 func SetupAndRun() {
 	logging.InitLogging()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		defer logging.LogPanic()
+		sig := <-signals
+		zlog.Log().Str("signal", sig.String()).Msg("server received termination signal")
+		// Preserve the signal exit status used by the process supervisor.
+		os.Exit(128 + int(sig.(syscall.Signal)))
+	}()
 	if err := config.ValidateResilience(); err != nil {
 		zlog.Fatal().Err(err).Msg("invalid resilience policy")
 	}
@@ -81,6 +94,9 @@ func run() error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	if cs, ok := store.AppStore.(*clustering.ClusteredStore); ok {
+		http.HandleFunc("GET /cluster/status", cs.Engine().ServeStatus)
+	}
 	if config.PrometheusEnabled {
 		metrics.StartMetricsEndpoint(opsListenOn) // /metrics + /healthz on the ops port
 		metrics.InitializeMetrics()
@@ -91,7 +107,12 @@ func run() error {
 			metrics.StartClusterMetrics(cs.Engine())
 		}
 	} else {
-		go func() { _ = http.ListenAndServe(opsListenOn, nil) }() // /healthz only
+		go func() {
+			defer logging.LogPanic()
+			if err := http.ListenAndServe(opsListenOn, nil); err != nil {
+				zlog.Error().Err(err).Msg("ops HTTP listener stopped")
+			}
+		}()
 	}
 	if _, ok := store.AppStore.(*clustering.ClusteredStore); ok {
 		zlog.Info().Msg("clustering active (TCP StreamCarrier peer transport)")
@@ -110,6 +131,5 @@ func run() error {
 	}
 	zlog.Info().Str("rpc_tcp", listenOn).Str("ops_http", opsListenOn).Bool("tls", tlsCfg != nil).
 		Msg("corndogs listening (CSIL-RPC over TCP)")
-	serveCSILRPCTCP(ln, srv) // blocks until the listener closes
-	return nil
+	return serveCSILRPCTCP(ln, srv)
 }

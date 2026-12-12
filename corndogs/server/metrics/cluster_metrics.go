@@ -1,83 +1,98 @@
 package metrics
 
 import (
-	"time"
-
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// Cluster metrics are deliberately low-cardinality: node-level gauges labeled only
-// by the bounded node_id (never by queue, task, or peer), so a large cluster or a
-// high queue count can't blow up the series count.
-var (
-	clusterIsLeader     *prometheus.GaugeVec
-	clusterEpoch        *prometheus.GaugeVec
-	clusterAppliedLSN   *prometheus.GaugeVec
-	clusterCommittedLSN *prometheus.GaugeVec
-	clusterAckCount     *prometheus.GaugeVec
-	clusterLeaderChng   *prometheus.CounterVec
-)
-
-func initClusterMetrics() {
-	labels := []string{"node_id"}
-	clusterIsLeader = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "is_leader", Help: "1 if this node currently leads, else 0",
-	}, labels)
-	clusterEpoch = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "epoch", Help: "Current leadership epoch (increments each election)",
-	}, labels)
-	clusterAppliedLSN = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "applied_lsn", Help: "Highest replication LSN applied locally",
-	}, labels)
-	clusterCommittedLSN = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "committed_lsn", Help: "Semi-sync commit point (LSN durable on the ack quorum)",
-	}, labels)
-	clusterAckCount = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "ack_count", Help: "Configured semi-sync durability quorum (follower acks per write)",
-	}, labels)
-	clusterLeaderChng = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: config.PrometheusNamespace, Subsystem: "cluster",
-		Name: "leader_changes_total", Help: "Number of observed leadership changes",
-	}, labels)
+type clusterCollector struct {
+	engine *clustering.Engine
+	desc   map[string]*prometheus.Desc
 }
 
-// StartClusterMetrics registers cluster gauges and starts a goroutine that samples
-// the engine's stats every few seconds and updates them. Called only when
-// clustering + Prometheus are both enabled.
-func StartClusterMetrics(engine *clustering.Engine) {
-	initClusterMetrics()
-	go func() {
-		var lastLeader string
-		var seenLeader bool
-		t := time.NewTicker(2 * time.Second)
-		defer t.Stop()
-		for range t.C {
-			s := engine.Stats()
-			id := s.NodeID
-			b := 0.0
-			if s.IsLeader {
-				b = 1
-			}
-			clusterIsLeader.WithLabelValues(id).Set(b)
-			clusterEpoch.WithLabelValues(id).Set(float64(s.Epoch))
-			clusterAppliedLSN.WithLabelValues(id).Set(float64(s.AppliedLSN))
-			clusterCommittedLSN.WithLabelValues(id).Set(float64(s.CommittedLSN))
-			clusterAckCount.WithLabelValues(id).Set(float64(s.AckCount))
-			leaderChanges := clusterLeaderChng.WithLabelValues(id)
-			if s.LeaderID != "" && (!seenLeader || s.LeaderID != lastLeader) {
-				if seenLeader {
-					leaderChanges.Inc()
-				}
-				lastLeader, seenLeader = s.LeaderID, true
+func newClusterCollector(engine *clustering.Engine) *clusterCollector {
+	c := &clusterCollector{engine: engine, desc: map[string]*prometheus.Desc{}}
+	add := func(name, help string, extra ...string) {
+		labels := append([]string{"node_id"}, extra...)
+		c.desc[name] = prometheus.NewDesc(prometheus.BuildFQName(config.PrometheusNamespace, "cluster", name), help, labels, nil)
+	}
+	add("is_leader", "1 when this node leads.")
+	add("epoch", "Current election term.")
+	add("applied_lsn", "Last local replication position.")
+	add("committed_lsn", "Last replication position acknowledged by the write quorum.")
+	add("ack_count", "Number of follower acknowledgements required.")
+	add("leader_changes_total", "Changes of leader observed after the first election.")
+	add("can_commit", "1 when the leader has a write quorum.")
+	add("live_followers", "Number of admitted live followers.")
+	add("follower_lag", "Batches between the leader and the last admitted acknowledgement.", "peer")
+	add("follower_admitted", "1 when the peer counts toward the write quorum.", "peer", "reason")
+	add("no_quorum_total", "Writes refused before application because the leader had no quorum.")
+	add("write_refusals_total", "Client refusals by cause.", "reason")
+	add("snapshot_total", "Completed or failed snapshot transfers.", "result")
+	add("snapshot_bytes", "Total snapshot chunk bytes sent or received.")
+	add("log_resets_total", "Replication log resets.")
+	add("peer_send_errors_total", "Failed peer sends by cause.", "peer", "reason")
+	add("peer_receive_errors_total", "Failed peer receives by cause.", "peer", "reason")
+	add("send_queue_drops_total", "Frames dropped at a peer send queue.", "peer")
+	return c
+}
+
+func (c *clusterCollector) Describe(ch chan<- *prometheus.Desc) {
+	for _, d := range c.desc {
+		ch <- d
+	}
+}
+func (c *clusterCollector) Collect(ch chan<- prometheus.Metric) {
+	s := c.engine.Stats()
+	emit := func(name string, typ prometheus.ValueType, v uint64, extra ...string) {
+		ch <- prometheus.MustNewConstMetric(c.desc[name], typ, float64(v), append([]string{s.NodeID}, extra...)...)
+	}
+	const gauge = prometheus.GaugeValue
+	const counter = prometheus.CounterValue
+	emit("is_leader", gauge, boolValue(s.IsLeader))
+	emit("can_commit", gauge, boolValue(s.CanCommit))
+	emit("epoch", gauge, s.Epoch)
+	emit("applied_lsn", gauge, s.AppliedLSN)
+	emit("committed_lsn", gauge, s.CommittedLSN)
+	emit("ack_count", gauge, uint64(s.AckCount))
+	emit("live_followers", gauge, uint64(s.LiveFollowers))
+	emit("leader_changes_total", counter, s.LeaderChanges)
+	emit("no_quorum_total", counter, s.NoQuorum)
+	emit("log_resets_total", counter, s.LogResets)
+	emit("snapshot_bytes", counter, s.SnapshotBytes)
+	for _, result := range []string{"sent", "received", "failed"} {
+		emit("snapshot_total", counter, s.Snapshots[result], result)
+	}
+	for reason, n := range s.Refusals {
+		emit("write_refusals_total", counter, n, reason)
+	}
+	for id, p := range s.Peers {
+		emit("follower_lag", gauge, p.Lag, id)
+		reason := p.Snapshot
+		if reason == "idle" {
+			reason = "no_ack"
+			if p.Admitted {
+				reason = "admitted"
 			}
 		}
-	}()
+		emit("follower_admitted", gauge, boolValue(p.Admitted), id, reason)
+		emit("send_queue_drops_total", counter, s.PeerErrors[clustering.PeerError{Peer: id, Direction: "send", Reason: "queue_full"}]+s.PeerErrors[clustering.PeerError{Peer: id, Direction: "send", Reason: "no_queue"}], id)
+	}
+	for key, n := range s.PeerErrors {
+		emit("peer_"+key.Direction+"_errors_total", counter, n, key.Peer, key.Reason)
+	}
+}
+
+func boolValue(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// StartClusterMetrics registers a collector that reads one consistent engine
+// view per scrape. Counters include events that occurred between scrapes.
+func StartClusterMetrics(engine *clustering.Engine) {
+	prometheus.MustRegister(newClusterCollector(engine))
 }

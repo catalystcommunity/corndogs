@@ -7,6 +7,7 @@ import (
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -24,7 +25,12 @@ var TasksInQueue *prometheus.GaugeVec
 // anything else on the default mux, e.g. /healthz) on addr.
 func StartMetricsEndpoint(addr string) {
 	http.Handle("/metrics", promhttp.Handler())
-	go func() { _ = http.ListenAndServe(addr, nil) }()
+	go func() {
+		defer logging.LogPanic()
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Error().Err(err).Msg("ops HTTP listener stopped")
+		}
+	}()
 }
 
 func InitializeMetrics() {
@@ -62,6 +68,8 @@ func InitializeMetrics() {
 // the tasks_in_queue metric
 func StartQueueSizeMetric(interval time.Duration, queryTimeout time.Duration) {
 	go func() {
+		defer logging.LogPanic()
+
 		ticker := time.NewTicker(interval)
 		for range ticker.C {
 			response, err := getQueueAndStateCounts(queryTimeout)

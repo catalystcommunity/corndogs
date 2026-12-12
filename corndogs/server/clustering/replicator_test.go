@@ -21,6 +21,8 @@ func ctxBg() context.Context { return context.Background() }
 // fault-injectable frame network. This exercises the ACTUAL storage + replication
 // integration deterministically, no sockets.
 type replNet struct {
+	dir      string
+	stops    map[string]func()
 	t        *testing.T
 	ids      []string
 	reps     map[string]*Replicator
@@ -49,27 +51,37 @@ func newReplNet(t *testing.T, size, ackCount int) *replNet {
 		t: t, reps: map[string]*Replicator{}, stores: map[string]*filestore.BoltStore{},
 		part: map[string]int{}, crashed: map[string]bool{}, latency: 1,
 	}
-	dir := t.TempDir()
+	n.dir = t.TempDir()
+	n.stops = map[string]func(){}
 	for i := 0; i < size; i++ {
 		id := fmt.Sprintf("n%d", i+1)
 		n.ids = append(n.ids, id)
 	}
 	sort.Strings(n.ids)
 	for i, id := range n.ids {
-		st := filestore.NewBoltStore(filestore.Config{Backend: "bolt", DataDir: filepath.Join(dir, id), AuditDir: filepath.Join(dir, id), Sync: filestore.SyncNever})
-		cleanup, err := st.Initialize()
-		require.NoError(t, err)
-		t.Cleanup(cleanup)
-		log, err := filestore.OpenReplLog(filepath.Join(dir, id, "repl"), 0, false)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = log.Close() })
-		node := cluster.NewNode(id, n.ids, cfg, int64(1000+i), 0)
-		node.MarkCaughtUp()
-		n.stores[id] = st
-		n.reps[id] = New(id, node, st, log, transportFunc(n.send), ackCount)
-		n.part[id] = 0
+		n.open(i, id, ackCount, cfg)
 	}
+	t.Cleanup(func() {
+		for _, stop := range n.stops {
+			stop()
+		}
+	})
 	return n
+}
+
+func (n *replNet) open(i int, id string, ackCount int, cfg cluster.Config) {
+	dir := filepath.Join(n.dir, id)
+	st := filestore.NewBoltStore(filestore.Config{Backend: "bolt", DataDir: dir, AuditDir: dir, Sync: filestore.SyncAlways})
+	cleanup, err := st.Initialize()
+	require.NoError(n.t, err)
+	log, err := filestore.OpenReplLog(filepath.Join(dir, "repl"), 1, false)
+	require.NoError(n.t, err)
+	node := cluster.NewNode(id, n.ids, cfg, int64(1000+i), 0)
+	node.MarkCaughtUp()
+	rep := New(id, node, st, log, transportFunc(n.send), ackCount)
+	rep.launch = func(f func()) { f() }
+	n.stores[id], n.reps[id] = st, rep
+	n.stops[id] = func() { rep.closeSnapshots(); require.NoError(n.t, log.Close()); cleanup() }
 }
 
 type transportFunc func(Frame)

@@ -18,8 +18,8 @@ accepts writes. The cluster-aware Go client follows a leader redirect when it
 sends a write to a follower.
 
 Nodes use a persistent TCP connection for election and replication traffic.
-Clients use CSIL-RPC over a separate persistent TCP connection. HTTP is only
-for health checks and Prometheus metrics.
+Clients use CSIL-RPC over a separate persistent TCP connection. Use HTTP for
+health checks, cluster status, and Prometheus metrics.
 
 ## Consistency and acknowledgements
 
@@ -50,6 +50,8 @@ Set these variables on each node:
 | `CORNDOGS_CLUSTER_RPC_ADVERTISE` | none | Advertise the client RPC address as `host:port`. With TLS, the node certificate must be valid for this host. |
 | `CORNDOGS_CLUSTER_ACK_COUNT` | `-1` | Set the required follower acknowledgements. `-1` selects the write-majority default. |
 | `CORNDOGS_CLUSTER_ASYNC` | `false` | Use asynchronous replication and ignore the acknowledgement count. |
+| `CORNDOGS_CLUSTER_RESYNC_ON_BOOT` | `false` | Replace local data with a leader snapshot on each start. |
+| `LOGLEVEL` | `info` in a cluster | Use `info` to see snapshot sizes and recovery messages. |
 | `CORNDOGS_CLUSTER_REPLLOG_CHUNK_MB` | `64` | Start a new replication log segment at this size. Use `0` for one segment. |
 | `CORNDOGS_CLUSTER_HEARTBEAT_TICKS` | `10` | Set the leader heartbeat interval in 100 ms ticks. |
 | `CORNDOGS_CLUSTER_FAILURE_TICKS` | `20` | Set the leader failure interval in 100 ms ticks. The value must be at least two times the heartbeat value. |
@@ -101,7 +103,7 @@ The cluster uses these network surfaces:
 | --- | --- | --- |
 | `CORNDOGS_LISTEN` | CSIL-RPC over TCP | Client requests |
 | `CORNDOGS_CLUSTER_LISTEN` | Cluster protocol over TCP | Election, replication, and topology updates |
-| `CORNDOGS_HTTP_LISTEN` | HTTP | `/healthz` and optional `/metrics` |
+| `CORNDOGS_HTTP_LISTEN` | HTTP | `/healthz`, `/cluster/status`, and optional `/metrics` |
 
 Set `PROMETHEUS_ENABLED=true` on each node to serve `/metrics` at
 `CORNDOGS_HTTP_LISTEN`. The default is `false`. Inspect these metrics:
@@ -126,15 +128,12 @@ Each node records a replication position with its data. A position is a batch
 LSN and a history tag. The tag identifies the epoch and the leader that wrote
 the batch.
 
-- A follower writes its position in the same database transaction as each
-  replicated batch.
-- A leader writes each batch to its replication log before it sends the batch
-  to followers. Each append reaches the operating system before the write
-  continues. A killed process does not lose an appended batch.
-- At start, a node uses the newer of the two positions. If the log does not end
-  at that position, the node restarts its log there.
-- At start, the node cuts off a partial final frame in the log. New appends
-  never follow unreadable bytes.
+Each node keeps its last 64 batches in the same bbolt transactions as the
+data and its position. At start, the node removes a partial log record and
+replays missing batches from the journal. A history gap outside the journal
+requires a log reset. The warning gives the data position and the log position.
+The leader removes old log segments after all live followers have passed them.
+Followers use the retention position from the leader to remove their old segments.
 
 The election prefers the node with the newest position. The random bid only
 breaks a tie. Thus, after a restart of all nodes, a node with all retained
@@ -191,3 +190,43 @@ its data.
   stays in the leader data without a log entry.
 - These tests do not establish arbitrary network-partition or power-loss
   guarantees.
+
+## Restore one member from the leader
+
+1. Verify that a different member has the correct data and can lead.
+2. Set `CORNDOGS_CLUSTER_RESYNC_ON_BOOT=true` on the member that needs repair.
+3. Restart that member with its usual data volume. It waits for a leader and
+   requests a snapshot. It cannot stand for election during this operation.
+4. Read `GET /cluster/status` on the leader. Wait for the member to show
+   `admitted: true` and `lag: 0`.
+5. Remove the setting. If you keep it, the member requests a new snapshot on
+   each start.
+
+Allow space on the leader volume for one compact file per follower that needs
+a snapshot. Allow space on the follower volume for the live database and the
+incoming file. The follower writes to `corndogs.bolt.restore`. It checks the
+CRC of each chunk and the SHA-256 checksum of the complete file before it
+replaces the live database. If a connection closes, the follower requests the
+next offset again. If the image has expired, the leader starts a new transfer.
+The messages `sending snapshot bytes=<n>` and `receiving snapshot bytes=<n>`
+give the size of the compact file.
+
+## Diagnose a write refusal
+
+Read `GET /cluster/status` on each node at `CORNDOGS_HTTP_LISTEN`. The
+response gives the role, leader, epoch, and write quorum state. On the
+leader, check each peer's admission state, acknowledged LSN, lag in batches,
+age of the last acknowledgement in seconds, snapshot state, and last error.
+The age is null until the first acknowledgement. The leader logs a loss of
+write quorum and reports the peer states every 30 seconds until it recovers.
+Use `/healthz` for process liveness.
+
+| Metric suffix under `corndogs_cluster_` | Meaning |
+| --- | --- |
+| `can_commit`, `live_followers` | Write quorum state and number of admitted followers |
+| `follower_lag{peer}`, `follower_admitted{peer,reason}` | Lag in batches and current admission state |
+| `no_quorum_total`, `write_refusals_total{reason}` | Writes refused without a quorum and refusals by cause |
+| `snapshot_total{result}`, `snapshot_bytes` | Transfers sent, received, or failed, and chunk bytes processed |
+| `log_resets_total` | Replication log resets after a history gap or snapshot installation |
+| `peer_send_errors_total{peer,reason}`, `peer_receive_errors_total{peer,reason}` | Transport errors by peer and cause |
+| `send_queue_drops_total{peer}` | Frames dropped before transmission |

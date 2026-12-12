@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -13,7 +15,15 @@ const (
 	RPCEnvelopeAllowance   = int64(1 * 1024 * 1024)
 )
 
-var LogLevel = GetEnvOrDefault("LOGLEVEL", "error")
+var LogLevel = GetEnvOrDefault("LOGLEVEL", defaultLogLevel())
+
+func defaultLogLevel() string {
+	if GetEnvAsBoolOrDefault("CORNDOGS_CLUSTER_ENABLED", "false") {
+		return "info"
+	}
+	return "error"
+}
+
 var PrometheusEnabled = GetEnvAsBoolOrDefault("PROMETHEUS_ENABLED", "false")
 var PrometheusNamespace = GetEnvOrDefault("PROMETHEUS_NAMESPACE", "corndogs")
 var PrometheusQueueSizeEnabled = GetEnvAsBoolOrDefault("PROMETHEUS_QUEUE_SIZE_ENABLED", "true")
@@ -30,6 +40,7 @@ func loadMaxPayloadBytes() int64 {
 	raw := GetEnvOrDefault("CORNDOGS_MAX_PAYLOAD_BYTES", strconv.FormatInt(DefaultMaxPayloadBytes, 10))
 	value, err := parseMaxPayloadBytes(raw)
 	if err != nil {
+		log.Error().Err(err).Str("setting", "CORNDOGS_MAX_PAYLOAD_BYTES").Msg("invalid configuration")
 		panic(err)
 	}
 	return value
@@ -66,6 +77,7 @@ func GetEnvAsIntOrDefault(env, defaultValue string) int {
 
 	intValue, err := strconv.ParseInt(value, 0, 64)
 	if err != nil {
+		log.Error().Err(err).Str("setting", env).Msg("invalid configuration")
 		panic(err)
 	}
 	return int(intValue)
@@ -79,6 +91,7 @@ func GetEnvAsBoolOrDefault(env, defaultValue string) bool {
 
 	boolValue, err := strconv.ParseBool(value)
 	if err != nil {
+		log.Error().Err(err).Str("setting", env).Msg("invalid configuration")
 		panic(err)
 	}
 	return boolValue
@@ -92,6 +105,7 @@ func GetEnvAsDurationOrDefault(env, defaultValue string) time.Duration {
 
 	durationValue, err := time.ParseDuration(value)
 	if err != nil {
+		log.Error().Err(err).Str("setting", env).Msg("invalid configuration")
 		panic(err)
 	}
 	return durationValue

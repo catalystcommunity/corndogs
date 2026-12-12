@@ -4,6 +4,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 )
 
 // ErrNotLeader lets the RPC layer return a leader redirect.
@@ -23,10 +25,16 @@ var ErrNoQuorum = errors.New("clustering: no write quorum; write not applied")
 // Engine serializes protocol state on one goroutine because Node and Replicator
 // are not safe for concurrent use.
 type Engine struct {
-	rep      *Replicator
-	settings Settings
-	tickDur  time.Duration
+	quorumShort             bool
+	quorumLogged            time.Time
+	noQuorum, leaderChanges uint64
+	lastLeader              string
+	refusals                map[string]uint64
+	rep                     *Replicator
+	settings                Settings
+	tickDur                 time.Duration
 
+	legacy    chan legacyInstall
 	frames    chan Frame
 	proposals chan proposal
 	stop      chan struct{}
@@ -38,8 +46,8 @@ type Engine struct {
 	now     int64
 
 	// A new leader needs time to receive the first follower acknowledgements.
-	leaderSince int64
-	wasLeader   bool
+	waitForAcksUntil int64
+	wasLeader        bool
 
 	// The RPC and metrics goroutines read these snapshots.
 	mu    sync.RWMutex
@@ -76,8 +84,10 @@ func NewEngine(rep *Replicator, settings Settings, tickDur time.Duration) *Engin
 	}
 	return &Engine{
 		rep:       rep,
+		refusals:  map[string]uint64{},
 		settings:  settings,
 		tickDur:   tickDur,
+		legacy:    make(chan legacyInstall),
 		frames:    make(chan Frame, 1024),
 		proposals: make(chan proposal, 256),
 		stop:      make(chan struct{}),
@@ -87,31 +97,43 @@ func NewEngine(rep *Replicator, settings Settings, tickDur time.Duration) *Engin
 }
 
 // Deliver hands an inbound frame to the engine (called by the network receiver).
-// Non-blocking: if the queue is full the frame is dropped, which the lossy
-// protocol tolerates (heartbeats + catch-up recover).
+// A full inbound queue applies backpressure to the TCP reader.
 func (e *Engine) Deliver(f Frame) {
 	select {
 	case e.frames <- f:
-	default:
+	case <-e.stop:
 	}
 }
 
 // Run drives the engine until Stop. It is the only goroutine that touches the
 // Replicator.
 func (e *Engine) Run() {
+	defer logging.LogPanic()
 	defer close(e.stopped)
+	defer e.rep.closeSnapshots()
 	ticker := time.NewTicker(e.tickDur)
 	defer ticker.Stop()
 	e.publishTopology()
+	e.refreshStats()
 	for {
+		proposals := e.proposals
+		// Let the first acknowledgements establish a shared history before a
+		// new leader assigns a history tag to any client write.
+		if e.rep.IsLeader() && !e.rep.CanCommit() && e.now < e.waitForAcksUntil {
+			proposals = nil
+		}
 		select {
 		case <-e.stop:
 			e.failAllWaiters(ErrCommitTimeout)
 			return
+		case req := <-e.legacy:
+			e.rep.restoreLegacy(req.from, req.src, req.lsn, req.epoch)
+			close(req.done)
+			e.afterStep()
 		case f := <-e.frames:
 			e.rep.Recv(e.now, f)
 			e.afterStep()
-		case p := <-e.proposals:
+		case p := <-proposals:
 			e.handleProposal(p)
 			e.afterStep()
 		case <-ticker.C:
@@ -134,11 +156,14 @@ func (e *Engine) Stop() {
 
 func (e *Engine) handleProposal(p proposal) {
 	if !e.rep.IsLeader() {
+		e.refusals["not_leader"]++
 		p.done <- ErrNotLeader
 		return
 	}
-	if e.quorumUnreachable() {
+	if !e.rep.CanCommit() {
 		// Reject before the local write so that the client can safely retry it.
+		e.noQuorum++
+		e.refusals["no_quorum"]++
 		p.done <- ErrNoQuorum
 		return
 	}
@@ -170,33 +195,21 @@ func (e *Engine) commitTimeoutTicks() int64 {
 	return 3 * e.settings.Election.FailureTimeout
 }
 
-// quorumUnreachable reports that a proposed write should be rejected before it is
-// applied because the semi-sync durability quorum is genuinely out of reach. It is
-// deliberately conservative: a freshly elected leader has not yet received its
-// followers' first heartbeat-ack, so CanCommit() is momentarily false even though
-// the write would commit as soon as those acks arrive. During that grace window
-// (one failure-timeout after becoming leader) we let the write through and rely on
-// the commit waiter; only once we have led long enough for a true view of followers
-// and still lack a quorum do we treat it as a partition and reject up front.
-func (e *Engine) quorumUnreachable() bool {
-	if e.rep.CanCommit() {
-		return false
-	}
-	return e.now-e.leaderSince >= e.settings.Election.FailureTimeout
-}
-
 // afterStep releases any commit waiters the latest step satisfied (or timed out)
 // and republishes topology if it changed.
 func (e *Engine) afterStep() {
-	// Track the leader-role edge so quorumUnreachable can grant a grace window from
+	// Track the leader-role edge so proposals can wait for the first acks from
 	// the moment this node becomes leader.
 	if isLeader := e.rep.IsLeader(); isLeader && !e.wasLeader {
-		e.leaderSince = e.now
+		e.waitForAcksUntil = e.now + e.settings.Election.FailureTimeout
 		e.wasLeader = true
 	} else if !isLeader {
 		e.wasLeader = false
 	}
 
+	if e.rep.CanCommit() {
+		e.waitForAcksUntil = 0
+	}
 	committed := e.rep.CommittedLSN()
 	kept := e.waiters[:0]
 	for _, w := range e.waiters {
@@ -206,6 +219,7 @@ func (e *Engine) afterStep() {
 		case e.now >= w.deadline || !e.rep.IsLeader():
 			// Timed out, or we lost leadership before committing → the client must
 			// retry (against the new leader).
+			e.refusals["commit_timeout"]++
 			w.done <- ErrCommitTimeout
 		default:
 			kept = append(kept, w)
@@ -234,7 +248,17 @@ func (e *Engine) Propose(fn func() error) error {
 	case <-e.stop:
 		return ErrNoQuorum // the engine stopped before it received the write
 	}
-	return <-done
+	select {
+	case err := <-done:
+		return err
+	case <-e.stopped:
+		select {
+		case err := <-done:
+			return err
+		default:
+			return ErrNoQuorum
+		}
+	}
 }
 
 // --- topology (read off-goroutine by the RPC/watch layer) ------------------
@@ -243,6 +267,12 @@ func (e *Engine) publishTopology() {
 	leaderID, epoch := e.rep.Node().Leader()
 	topo := Topology{Epoch: epoch, LeaderID: leaderID}
 	e.mu.Lock()
+	if leaderID != "" && leaderID != e.lastLeader {
+		if e.lastLeader != "" {
+			e.leaderChanges++
+		}
+		e.lastLeader = leaderID
+	}
 	changed := topo.Epoch != e.topo.Epoch || topo.LeaderID != e.topo.LeaderID
 	e.topo = topo
 	if changed {
@@ -284,6 +314,13 @@ func (e *Engine) WatchTopology() <-chan struct{} {
 // metrics. It is captured on the engine goroutine (via a proposal-style hop) so it
 // reads the protocol state without a data race.
 type Stats struct {
+	CanCommit                                         bool                  `json:"can_commit"`
+	LiveFollowers                                     int                   `json:"live_followers"`
+	Peers                                             map[string]PeerStatus `json:"peers"`
+	NoQuorum, LogResets, SnapshotBytes, LeaderChanges uint64                `json:"-"`
+	Snapshots, Refusals                               map[string]uint64     `json:"-"`
+	PeerErrors                                        map[PeerError]uint64  `json:"-"`
+
 	NodeID       string `json:"node_id"`
 	Role         string `json:"role"`
 	IsLeader     bool   `json:"is_leader"`
@@ -315,6 +352,7 @@ func (e *Engine) refreshStats() {
 		CommittedLSN: e.rep.CommittedLSN(),
 		AckCount:     e.settings.DurabilityAckCount(),
 	}
+	e.status(&s)
 	e.mu.Lock()
 	e.stats = s
 	e.mu.Unlock()
