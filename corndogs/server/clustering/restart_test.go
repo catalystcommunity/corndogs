@@ -18,23 +18,23 @@ import (
 // restartCluster runs real nodes over localhost TCP on fixed data directories, so
 // a test can stop every node and start it again on its existing storage.
 type restartCluster struct {
-	t     *testing.T
-	dir   string
-	ids   []string
-	addr  map[string]string
-	nodes map[string]*liveNode
-	stops map[string]func()
+	t        *testing.T
+	dir      string
+	ids      []string
+	addr     map[string]string
+	nodes    map[string]*liveNode
+	stops    map[string]func()
+	maxFrame int
+	resync   string
 }
 
-func newRestartCluster(t *testing.T, basePort int) *restartCluster {
+func newRestartCluster(t *testing.T) *restartCluster {
 	c := &restartCluster{
 		t: t, dir: t.TempDir(), ids: []string{"n1", "n2", "n3"},
 		addr:  map[string]string{},
 		nodes: map[string]*liveNode{}, stops: map[string]func(){},
 	}
-	for i, id := range c.ids {
-		c.addr[id] = fmt.Sprintf("127.0.0.1:%d", basePort+i)
-	}
+	c.addr = reservePeerAddresses(t, c.ids)
 	t.Cleanup(func() {
 		for _, id := range c.ids {
 			c.kill(id)
@@ -54,6 +54,10 @@ func (c *restartCluster) start(id string) {
 		Listen: c.addr[id], RPCAdvertise: "rpc-" + id, Election: mustDefaultElection(),
 	}
 	tr := NewTCPTransport(id, s.Listen, c.addr, s.RPCAdvertise)
+	if c.maxFrame > 0 {
+		tr.maxFrame = c.maxFrame
+	}
+	s.ResyncOnBoot = c.resync == id
 	rep, err := Build(s, st, filepath.Join(c.dir, id), tr, seedFromID(id))
 	require.NoError(t, err)
 	eng := NewEngine(rep, s, 10*time.Millisecond)
@@ -190,7 +194,7 @@ func TestFullClusterRestartRecovers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live networked cluster test; skipped in -short")
 	}
-	c := newRestartCluster(t, 57191)
+	c := newRestartCluster(t)
 	for _, id := range c.ids {
 		c.start(id)
 	}
@@ -362,4 +366,29 @@ func TestRecoveredPositionPrefersNewerHistory(t *testing.T) {
 	require.Equal(t, uint64(8), st.ReplLSN())
 	require.Equal(t, uint64(8), log.LastLSN(), "the log restarts at the recovered position")
 	require.Equal(t, uint64(4), node.Epoch(), "a new election must use a higher epoch than the data")
+}
+
+func TestTCPResyncWithSmallFrames(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live TCP cluster")
+	}
+	c := newRestartCluster(t)
+	c.maxFrame = 32 << 10
+	c.start("n1")
+	c.start("n2")
+	var ids []string
+	for i := 0; i < 24; i++ {
+		task, err := c.submit("small-frames", string(make([]byte, 8<<10)))
+		require.NoError(t, err)
+		ids = append(ids, task.Uuid)
+	}
+	c.resync = "n3"
+	c.start("n3")
+	require.Eventually(t, func() bool {
+		s := c.nodes["n3"].engine.Stats()
+		return s.Snapshots["received"] == 1 && s.SnapshotBytes > uint64(c.maxFrame)
+	}, 5*time.Second, 10*time.Millisecond)
+	task, err := c.submit("small-frames", "after resync")
+	require.NoError(t, err)
+	c.converged(append(ids, task.Uuid))
 }

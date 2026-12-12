@@ -7,6 +7,7 @@ import (
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/metrics"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store"
 	zlog "github.com/rs/zerolog/log"
@@ -34,6 +35,8 @@ func logResiliencePolicy() {
 func startReceiptPurge(interval time.Duration) (stop func()) {
 	done := make(chan struct{})
 	go func() {
+		defer logging.LogPanic()
+
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {

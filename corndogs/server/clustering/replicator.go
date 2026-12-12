@@ -12,6 +12,8 @@ package clustering
 
 import (
 	"bytes"
+	"errors"
+	"io"
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/cluster"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store/filestore"
@@ -48,18 +50,23 @@ const (
 	// FrameTopology is a pushed cluster view: From = leader id, Addr = leader RPC
 	// URL, Epoch = leadership epoch.
 	FrameTopology
+	FrameSnapshotChunk
+	FrameSnapshotNext
+	FrameSnapshotFailed
 )
 
 // Frame is one message on the cluster transport. Exactly one payload is set per
 // Kind.
 type Frame struct {
-	Kind        FrameKind
-	From, To    string
-	Msg         cluster.Message
-	Batch       filestore.MutationBatch
-	AfterLSN    uint64
-	Snapshot    []byte
-	SnapshotLSN uint64
+	Kind          FrameKind
+	From, To      string
+	Msg           cluster.Message
+	Batch         filestore.MutationBatch
+	AfterLSN      uint64
+	Snapshot      []byte
+	SnapshotLSN   uint64
+	Chunk         ChunkHeader
+	SnapshotError string
 
 	// AfterEpoch is the epoch of the requester's batch at AfterLSN, so the leader
 	// can check that the requester's history matches its own. SnapshotEpoch is
@@ -81,14 +88,9 @@ type Transport interface {
 
 // Replicator coordinates one node's election + replication.
 //
-// Every node records a replication position (epoch, LSN) with its data: a
-// follower in the bbolt transaction that applies a batch, a leader in its
-// replication log. At start, New takes the newer of the two. The leader checks
-// each follower's position against its own history before it counts the
-// follower's acknowledgements or sends it log batches. A follower with a
-// different history is rolled back with a snapshot. A follower with newer
-// history makes the leader step down, so the next election (which prefers the
-// newest position) keeps that history.
+// A leader counts a follower only after it verifies the follower's history.
+// A follower with a different history receives a snapshot. A follower with
+// newer history makes the leader step down.
 type Replicator struct {
 	id       string
 	node     *cluster.Node
@@ -104,10 +106,17 @@ type Replicator struct {
 
 	// needSnapshot: the local data has no known position (or a history the
 	// leader does not share), so this node accepts only a leader snapshot.
-	needSnapshot bool
-	now          int64
-	snapAskedAt  int64            // follower: when it last asked for a snapshot
-	snapSentAt   map[string]int64 // leader: when it last sent each follower a snapshot
+	needSnapshot   bool
+	now            int64
+	snapAskedAt    int64 // follower: when it last asked for a snapshot
+	outgoing       map[string]*snapshotSend
+	incoming       *snapshotReceive
+	snapshotErrors map[string]string
+	snapshotCounts map[string]uint64
+	snapshotBytes  uint64
+	logResets      uint64
+	launch         func(func())
+	snapSentAt     map[string]int64 // leader: when it last sent each follower a snapshot
 }
 
 // snapshotGapTicks limits how often one follower asks for, or receives, a
@@ -119,11 +128,19 @@ const snapshotGapTicks = 20
 // the replication log and ship to followers. ackCount is the semi-sync durability
 // quorum (default ⌊N/2⌋ for split-brain safety; see docs §6).
 func New(id string, node *cluster.Node, store *filestore.BoltStore, log *filestore.ReplLog, tr Transport, ackCount int) *Replicator {
-	r := &Replicator{id: id, node: node, store: store, log: log, tr: tr, ackCount: ackCount, snapSentAt: map[string]int64{}}
+	r := &Replicator{
+		id: id, node: node, store: store, log: log, tr: tr, ackCount: ackCount,
+		snapSentAt: map[string]int64{}, outgoing: map[string]*snapshotSend{},
+		snapshotErrors: map[string]string{}, snapshotCounts: map[string]uint64{},
+		launch: func(f func()) { go f() },
+	}
 	pos, known := r.recoverPosition()
 	store.SetReplicationTag(func() uint64 { return cluster.HistoryTag(node.Epoch(), node.MemberIndex()) })
 	store.EnableReplication(pos.LSN, r.onCaptured)
 	node.SetPosition(pos)
+	if pos.LSN > 0 {
+		node.WaitForLeader()
+	}
 	if !known {
 		r.needSnapshot = true
 		node.HoldJoining()
@@ -131,13 +148,8 @@ func New(id string, node *cluster.Node, store *filestore.BoltStore, log *filesto
 	return r
 }
 
-// recoverPosition finds the replication position of the local data. The stored
-// position (written by follower applies and before snapshots) and the log head
-// (written by leader appends) can each be newer, depending on the node's last
-// role; the newer one describes the data. When the log does not end at that
-// position, it is reset to continue from it. known is false when the data has
-// tasks but no recorded position, for example a follower from a release that did
-// not record positions: LSN 0 would be wrong, so the node must take a snapshot.
+// The stored position describes the data, including after a rollback. A
+// legacy leader without a stored position can recover from its log head.
 func (r *Replicator) recoverPosition() (pos cluster.Position, known bool) {
 	logPos := cluster.Position{LastEpoch: r.log.LastEpoch(), LSN: r.log.LastLSN()}
 	pos = logPos
@@ -147,16 +159,38 @@ func (r *Replicator) recoverPosition() (pos cluster.Position, known bool) {
 		return cluster.Position{}, false
 	}
 	if ok {
-		if stored := (cluster.Position{LastEpoch: ep, LSN: lsn}); logPos.Less(stored) {
-			pos = stored
-		}
+		pos = cluster.Position{LastEpoch: ep, LSN: lsn}
 	}
 	if pos.LSN == 0 {
 		if has, herr := filestore.HasTaskData(r.store.DB()); herr != nil || has {
+			zlog.Warn().Err(herr).Str("node", r.id).Msg("clustering: unknown local history; waiting for a snapshot")
 			return cluster.Position{}, false
 		}
 	}
+	pending, err := r.store.PendingLogReset()
+	if err != nil {
+		zlog.Error().Err(err).Msg("cannot read snapshot install marker")
+		return cluster.Position{}, false
+	}
+	if pending {
+		if err := r.resetInstalledLog(pos.LSN, pos.LastEpoch); err != nil {
+			zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot finish interrupted log reset")
+			return pos, false
+		}
+		return pos, true
+	}
 	if pos != logPos {
+		err := filestore.RepairLog(r.store.DB(), r.log, pos.LSN)
+		if err == nil && r.log.LastEpoch() == pos.LastEpoch {
+			zlog.Info().Str("node", r.id).Interface("log_position", logPos).Interface("data_position", pos).Msg("clustering: repaired replication log from journal")
+			return pos, true
+		}
+		if err != nil && !errors.Is(err, filestore.ErrJournalGap) {
+			zlog.Error().Err(err).Str("node", r.id).Msg("clustering: replication journal replay failed")
+			return cluster.Position{}, false
+		}
+		r.logResets++
+		zlog.Warn().Str("node", r.id).Interface("log_position", logPos).Interface("data_position", pos).Msg("clustering: history unavailable in journal; resetting replication log")
 		if err := r.log.Reset(pos.LSN+1, pos.LastEpoch); err != nil {
 			zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot reset the replication log")
 			return cluster.Position{}, false
@@ -178,15 +212,24 @@ func (r *Replicator) onCaptured(b filestore.MutationBatch) {
 	}
 }
 
-// appendLog adds b to the replication log. If the log cannot continue at b (for
-// example after an I/O error), the log restarts at b; followers behind that
-// point then receive a snapshot.
+// appendLog repairs an interrupted append from the journal. While storage
+// returns an I/O error, keep the existing segments for the next retry.
 func (r *Replicator) appendLog(b filestore.MutationBatch) {
-	if err := r.log.Append(b); err != nil {
-		zlog.Warn().Err(err).Str("node", r.id).Uint64("lsn", b.LSN).Msg("clustering: replication log append failed; restarting the log")
-		if rerr := r.log.Reset(b.LSN+1, b.Epoch); rerr != nil {
-			zlog.Error().Err(rerr).Str("node", r.id).Msg("clustering: cannot reset the replication log")
+	err := r.log.Append(b)
+	if err == nil {
+		return
+	}
+	zlog.Warn().Err(err).Str("node", r.id).Uint64("lsn", b.LSN).Msg("clustering: replication log append failed")
+	err = filestore.RepairLog(r.store.DB(), r.log, b.LSN)
+	if errors.Is(err, filestore.ErrJournalGap) {
+		zlog.Warn().Str("node", r.id).Uint64("log_lsn", r.log.LastLSN()).Uint64("log_epoch", r.log.LastEpoch()).Uint64("data_epoch", b.Epoch).Uint64("data_lsn", b.LSN).Msg("clustering: log gap exceeds journal; resetting log")
+		err = r.log.Reset(b.LSN+1, b.Epoch)
+		if err == nil {
+			r.logResets++
 		}
+	}
+	if err != nil {
+		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot repair replication log")
 	}
 }
 
@@ -195,12 +238,22 @@ func (r *Replicator) appendLog(b filestore.MutationBatch) {
 func (r *Replicator) Tick(now int64) {
 	r.now = now
 	r.node.Tick(now)
+	r.advanceSnapshots()
+	if now%10 == 0 {
+		r.truncateLog()
+	}
 	r.drainNode()
 	r.refreshCommitted()
 }
 
 func (r *Replicator) drainNode() {
 	for _, m := range r.node.TakeOutbox() {
+		if m.Type == cluster.MsgHeartbeat {
+			m.AckLSN = r.log.FirstLSN()
+		}
+		if r.needSnapshot && m.Type == cluster.MsgHeartbeatAck {
+			continue
+		}
 		r.tr.Send(Frame{Kind: FrameMsg, From: r.id, To: m.To, Msg: m})
 	}
 }
@@ -208,8 +261,8 @@ func (r *Replicator) drainNode() {
 func (r *Replicator) refreshCommitted() {
 	if r.node.Role() == cluster.RoleLeader {
 		if !r.wasLeader {
-			// Freshly elected: everything already in our log is committed on us.
-			r.committedLSN = r.store.ReplLSN()
+			// Confirm the inherited log with this term’s quorum.
+			r.committedLSN = r.node.DurableLSN(r.ackCount)
 			r.wasLeader = true
 			r.snapSentAt = map[string]int64{}
 		}
@@ -226,7 +279,6 @@ func (r *Replicator) Recv(now int64, f Frame) {
 	r.now = now
 	switch f.Kind {
 	case FrameMsg:
-
 		if f.Msg.Type == cluster.MsgHeartbeatAck && r.node.Role() == cluster.RoleLeader && f.Msg.Epoch == r.node.Epoch() {
 			// Count an acknowledgement only from a follower whose history matches.
 			if !r.admitFollower(f.From, cluster.Position{LastEpoch: f.Msg.LastEpoch, LSN: f.Msg.AckLSN}) {
@@ -234,6 +286,11 @@ func (r *Replicator) Recv(now int64, f Frame) {
 			}
 		}
 		r.node.Recv(now, f.Msg)
+		if f.Msg.Type == cluster.MsgHeartbeat && f.From == r.node.LeaderID() && f.Msg.Epoch == r.node.Epoch() && f.Msg.AckLSN > r.log.FirstLSN() {
+			if err := r.log.Truncate(min(f.Msg.AckLSN, r.log.LastLSN())); err != nil {
+				zlog.Warn().Err(err).Str("node", r.id).Msg("clustering: follower log truncation failed")
+			}
+		}
 		r.drainNode()
 		r.refreshCommitted()
 		r.maybeCatchUp()
@@ -243,8 +300,18 @@ func (r *Replicator) Recv(now int64, f Frame) {
 		r.serveCatchup(f)
 	case FrameSnapshotReq:
 		r.serveSnapshot(f.From)
+	case FrameSnapshotChunk:
+		r.receiveChunk(f)
+	case FrameSnapshotFailed:
+		if s := r.outgoing[f.From]; s != nil && s.file != nil && s.header.ID == f.Chunk.ID && r.IsLeader() && s.header.Term == r.node.Epoch() {
+			r.failSnapshot(f.From, errors.New(f.SnapshotError))
+			discardFile(s.file)
+			delete(r.outgoing, f.From)
+		}
+	case FrameSnapshotNext:
+		r.sendNext(f)
 	case FrameSnapshot:
-		r.restore(f)
+		r.restoreLegacy(f.From, bytes.NewReader(f.Snapshot), f.SnapshotLSN, f.SnapshotEpoch)
 	}
 }
 
@@ -253,6 +320,22 @@ func (r *Replicator) Recv(now int64, f Frame) {
 // histories differ, or the log no longer holds the follower's position, the
 // follower receives a snapshot.
 func (r *Replicator) admitFollower(from string, pos cluster.Position) bool {
+	if s := r.outgoing[from]; s != nil {
+		// A lost final offset acknowledgement does not block admission after
+		// the follower confirms the installed image with a heartbeat.
+		if s.file == nil || s.next != s.header.Total || pos.LSN != s.header.LSN || pos.LastEpoch != s.header.Epoch {
+			// An unsolicited first chunk can be lost before the follower
+			// knows to request offsets. A repeated old ack retries it.
+			if s.file != nil && s.last.Chunk.Offset == 0 && r.now-s.touched >= snapshotGapTicks {
+				r.tr.Send(s.last)
+				s.touched = r.now
+			}
+			return false
+		}
+		discardFile(s.file)
+		delete(r.outgoing, from)
+		r.snapshotCounts["sent"]++
+	}
 	if r.node.Position().Less(pos) {
 		zlog.Warn().Str("node", r.id).Str("follower", from).Uint64("follower_lsn", pos.LSN).
 			Uint64("follower_tag", pos.LastEpoch).Msg("clustering: follower holds newer history; stepping down")
@@ -260,7 +343,8 @@ func (r *Replicator) admitFollower(from string, pos cluster.Position) bool {
 		r.drainNode()
 		return false
 	}
-	if ep, ok := r.log.EpochAt(pos.LSN); ok && ep == pos.LastEpoch {
+	if ep, ok := r.log.EpochAt(pos.LSN); ok && ep == pos.LastEpoch && pos.LSN+1 >= r.log.FirstLSN() {
+		delete(r.snapshotErrors, from)
 		return true
 	}
 	r.serveSnapshot(from)
@@ -329,6 +413,10 @@ func (r *Replicator) requestSnapshot() {
 	if r.snapAskedAt != 0 && r.now-r.snapAskedAt < snapshotGapTicks {
 		return
 	}
+	if r.incoming != nil {
+		r.requestNext(r.incoming)
+		return
+	}
 	r.snapAskedAt = r.now
 	r.tr.Send(Frame{Kind: FrameSnapshotReq, From: r.id, To: leader})
 }
@@ -359,71 +447,68 @@ func (r *Replicator) serveCatchup(f Frame) {
 	if f.AfterLSN >= r.store.ReplLSN() {
 		return // nothing to send
 	}
-	if f.AfterLSN+1 < r.log.FirstLSN() {
-		r.serveSnapshot(f.From)
-		return
-	}
+	// Bound each replay window. A follower requests the next window on a
+	// heartbeat until its position reaches the advertised leader head.
+	const replayBytes = 4 << 20
+	remaining := replayBytes
 	err := r.log.ReadFrom(f.AfterLSN, func(b filestore.MutationBatch) error {
-		r.tr.Send(Frame{Kind: FrameBatch, From: r.id, To: f.From, Batch: b})
+		frame := Frame{Kind: FrameBatch, From: r.id, To: f.From, Batch: b}
+		r.tr.Send(frame)
+		remaining -= frameSize(frame)
+		if remaining <= 0 {
+			return io.EOF
+		}
 		return nil
 	})
+	if errors.Is(err, io.EOF) {
+		return
+	}
 	if err != nil {
 		zlog.Warn().Err(err).Str("node", r.id).Msg("clustering: cannot read the replication log; sending a snapshot")
 		r.serveSnapshot(f.From)
 	}
 }
 
-// serveSnapshot (leader) ships a consistent snapshot to the requester, at most
-// once per snapshotGapTicks per requester. The leader first records its
-// position in the database, so the snapshot carries that position.
-func (r *Replicator) serveSnapshot(to string) {
-	if r.node.Role() != cluster.RoleLeader {
-		return
-	}
-	if last, ok := r.snapSentAt[to]; ok && r.now-last < snapshotGapTicks {
-		return
-	}
-	r.snapSentAt[to] = r.now
-	pos := r.node.Position()
-	// All clustered writes run on the engine goroutine, as this call does, so no
-	// write can change the data between this stamp and the snapshot.
-	if err := filestore.StampReplPosition(r.store.DB(), pos.LSN, pos.LastEpoch); err != nil {
-		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot record the snapshot position")
-		return
-	}
-	var buf bytes.Buffer
-	lsn, err := r.store.SnapshotTo(&buf)
-	if err != nil {
-		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot take a snapshot")
-		return
-	}
-	r.tr.Send(Frame{Kind: FrameSnapshot, From: r.id, To: to, Snapshot: buf.Bytes(), SnapshotLSN: lsn, SnapshotEpoch: pos.LastEpoch})
-}
-
 // restore (follower) installs a snapshot from the current leader — the rollback
 // path: it discards any diverged or unknown local state, re-bases on the leader's
 // snapshot, and restarts its log at the snapshot position.
-func (r *Replicator) restore(f Frame) {
-	if leader, _ := r.node.Leader(); leader == "" || f.From != leader {
+func (r *Replicator) restoreLegacy(from string, src io.Reader, lsn, epoch uint64) {
+	if leader, _ := r.node.Leader(); leader == "" || from != leader {
 		return
 	}
-	if err := r.store.RestoreSnapshot(bytes.NewReader(f.Snapshot), f.SnapshotLSN); err != nil {
-		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot restore a snapshot")
+	if err := r.store.RestoreReplica(src, lsn, epoch); err != nil {
+		r.failSnapshot(from, err)
 		return
 	}
-	// A snapshot from a leader that did not record its position has none.
-	if err := filestore.StampReplPosition(r.store.DB(), f.SnapshotLSN, f.SnapshotEpoch); err != nil {
-		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot record the restored position")
+	if err := r.finishRestore(lsn, epoch); err != nil {
+		r.failSnapshot(from, err)
 		return
 	}
-	if err := r.log.Reset(f.SnapshotLSN+1, f.SnapshotEpoch); err != nil {
+	r.snapshotCounts["received"]++
+}
+
+func (r *Replicator) resetInstalledLog(lsn, epoch uint64) error {
+	zlog.Warn().Str("node", r.id).Uint64("log_lsn", r.log.LastLSN()).Uint64("log_epoch", r.log.LastEpoch()).Uint64("snapshot_lsn", lsn).Uint64("snapshot_epoch", epoch).Msg("clustering: resetting log after snapshot install")
+	if err := r.log.Reset(lsn+1, epoch); err != nil {
+		return err
+	}
+	r.logResets++
+	return r.store.ClearLogReset()
+}
+
+func (r *Replicator) finishRestore(lsn, epoch uint64) error {
+	if err := r.resetInstalledLog(lsn, epoch); err != nil {
 		zlog.Error().Err(err).Str("node", r.id).Msg("clustering: cannot reset the replication log")
+		r.needSnapshot = true
+		return err
 	}
 	r.needSnapshot = false
-	r.node.SetPosition(cluster.Position{LastEpoch: f.SnapshotEpoch, LSN: f.SnapshotLSN})
+	delete(r.snapshotErrors, r.node.LeaderID())
+	r.node.SetPosition(cluster.Position{LastEpoch: epoch, LSN: lsn})
 	r.node.MarkCaughtUp()
-	zlog.Info().Str("node", r.id).Uint64("lsn", f.SnapshotLSN).Uint64("tag", f.SnapshotEpoch).Msg("clustering: restored a leader snapshot")
+	zlog.Info().Str("node", r.id).Uint64("lsn", lsn).Uint64("tag", epoch).Msg("clustering: restored a leader snapshot")
 	r.ackLeader()
+	return nil
 }
 
 // --- client-facing API -----------------------------------------------------

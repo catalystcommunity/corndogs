@@ -12,6 +12,7 @@ import (
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/csilrpc"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 	zlog "github.com/rs/zerolog/log"
 )
 
@@ -27,18 +28,19 @@ const maxConcurrentPerConn = 256
 
 // serveCSILRPCTCP accepts connections on ln and serves CSIL-RPC on each until ln
 // is closed.
-func serveCSILRPCTCP(ln net.Listener, svc api.CorndogsService) {
+func serveCSILRPCTCP(ln net.Listener, svc api.CorndogsService) error {
 	routes := buildRPCRoutes(svc)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return // listener closed
+			return err
 		}
 		go serveConn(conn, routes)
 	}
 }
 
 func serveConn(conn net.Conn, routes map[string]rpcHandlerFunc) {
+	defer logging.LogPanic()
 	raw := conn
 	if tc, ok := conn.(*tls.Conn); ok {
 		raw = tc.NetConn()
@@ -66,6 +68,7 @@ func serveConn(conn net.Conn, routes map[string]rpcHandlerFunc) {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(frame []byte) {
+			defer logging.LogPanic()
 			defer wg.Done()
 			defer func() { <-sem }()
 			out := handleRPCFrame(ctx, routes, frame)

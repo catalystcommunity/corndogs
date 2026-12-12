@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 
+	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
 
@@ -19,6 +20,7 @@ func NewRootCommand() *cobra.Command {
 
 func Execute() {
 	if err := NewRootCommand().Execute(); err != nil {
+		log.Error().Err(err).Msg("command failed")
 		os.Exit(1)
 	}
 }

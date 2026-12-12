@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -99,6 +100,72 @@ func applyBatch(tx *bolt.Tx, b MutationBatch) error {
 		return err
 	}
 	return putReplPosition(meta, b.LSN, b.Epoch)
+}
+
+// Keep enough committed batches to repair a torn or missing log suffix. The
+// journal is local metadata and is never captured as a replicated mutation.
+const journalDepth = 64
+
+var journalBucket = []byte("repl-journal")
+var ErrJournalGap = errors.New("missing replication journal batch")
+
+func journalKey(lsn uint64) []byte {
+	return binary.BigEndian.AppendUint64(nil, lsn)
+}
+
+func journalBatch(tx *bolt.Tx, b MutationBatch) error {
+	bucket, err := tx.CreateBucketIfNotExists(journalBucket)
+	if err != nil {
+		return err
+	}
+	var v bytes.Buffer
+	v.Write(journalKey(b.Epoch))
+	if err := EncodeBatch(&v, b); err != nil {
+		return err
+	}
+	if err := bucket.Put(journalKey(b.LSN), v.Bytes()); err != nil {
+		return err
+	}
+	if b.LSN > journalDepth {
+		return bucket.Delete(journalKey(b.LSN - journalDepth))
+	}
+	return nil
+}
+
+// RepairLog replays the suffix from the same transactions that changed the data.
+func RepairLog(db *bolt.DB, log *ReplLog, lsn uint64) error {
+	head := log.LastLSN()
+	if head >= lsn || lsn-head > journalDepth {
+		return ErrJournalGap
+	}
+	return db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(journalBucket)
+		if bucket == nil {
+			return ErrJournalGap
+		}
+		// Verify the prefix when the journal still contains its last entry.
+		if v := bucket.Get(journalKey(head)); len(v) >= 8 && binary.BigEndian.Uint64(v) != log.LastEpoch() {
+			return ErrJournalGap
+		}
+		for n := head + 1; n <= lsn; n++ {
+			v := bucket.Get(journalKey(n))
+			if len(v) < 8 {
+				return ErrJournalGap
+			}
+			b, err := DecodeBatch(bytes.NewReader(v[8:]))
+			if err != nil {
+				return err
+			}
+			if b.LSN != n {
+				return fmt.Errorf("journal batch %d holds LSN %d", n, b.LSN)
+			}
+			b.Epoch = binary.BigEndian.Uint64(v)
+			if err := log.Append(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // keyReplPosition holds the replication position (LSN, epoch) that the local

@@ -1,12 +1,17 @@
 package clustering
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/csilrpc"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 )
 
 // TCPTransport carries cluster traffic over persistent TCP connections framed with
@@ -17,14 +22,15 @@ import (
 // connection, sends FrameSubscribe, and the node pushes FrameTopology on it
 // immediately and on every leadership change — no long-poll.
 type TCPTransport struct {
-	self      string
-	peerAddr  map[string]string // peer id -> cluster TCP address
-	rpcAddr   string            // this node's advertised client RPC URL
-	listenOn  string
-	maxFrame  int
-	engine    *Engine
-	rpcAddrMu sync.RWMutex
-	rpcAddrs  map[string]string // learned id -> client RPC URL (from FrameHello)
+	diagnostics transportErrors
+	self        string
+	peerAddr    map[string]string // peer id -> cluster TCP address
+	rpcAddr     string            // this node's advertised client RPC URL
+	listenOn    string
+	maxFrame    int
+	engine      *Engine
+	rpcAddrMu   sync.RWMutex
+	rpcAddrs    map[string]string // learned id -> client RPC URL (from FrameHello)
 
 	ln       net.Listener
 	outMu    sync.Mutex
@@ -40,7 +46,7 @@ type TCPTransport struct {
 	in   map[net.Conn]struct{} // accepted peer connections, closed by Close
 }
 
-const clusterMaxFrame = 256 << 20 // snapshots can be large
+const clusterMaxFrame = 256 << 20 // per-frame limit, independent of snapshot size
 
 // keepAlivePeriod probes idle TCP connections so a silently-dropped link (a NAT or
 // firewall reaping an idle follower↔follower connection) is refreshed and, if truly
@@ -119,11 +125,13 @@ func (t *TCPTransport) Send(f Frame) {
 	q := t.out[f.To]
 	t.outMu.Unlock()
 	if q == nil {
+		t.report(f.To, "send", "no_queue", int(f.Kind), frameSize(f), errors.New("no peer send queue"))
 		return
 	}
 	select {
 	case q <- f:
 	default:
+		t.report(f.To, "send", "queue_full", int(f.Kind), frameSize(f), errors.New("peer send queue full"))
 	}
 }
 
@@ -131,6 +139,7 @@ func (t *TCPTransport) Send(f Frame) {
 // drains its send queue onto it, prefixing a FrameHello so the peer learns our RPC
 // address.
 func (t *TCPTransport) peerSender(id, addr string, q chan Frame) {
+	defer logging.LogPanic()
 	defer t.dialWG.Done()
 	for {
 		select {
@@ -140,7 +149,8 @@ func (t *TCPTransport) peerSender(id, addr string, q chan Frame) {
 		}
 		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 		if err != nil {
-			if t.sleep(500 * time.Millisecond) {
+			t.report(id, "send", "dial", -1, 0, err)
+			if t.sleep(50 * time.Millisecond) {
 				return
 			}
 			continue
@@ -148,18 +158,19 @@ func (t *TCPTransport) peerSender(id, addr string, q chan Frame) {
 		enableKeepAlive(conn)
 		carrier, err := csilrpc.NewStreamCarrierWithMaxFrame(conn, t.maxFrame)
 		if err != nil {
+			t.report(id, "send", "carrier", -1, 0, err)
 			conn.Close()
 			return
 		}
 		// Advertise who we are + our RPC URL first.
 		if t.sendFrame(carrier, Frame{Kind: FrameHello, From: t.self, To: id, Addr: t.rpcAddr}) != nil {
 			conn.Close()
-			if t.sleep(500 * time.Millisecond) {
+			if t.sleep(50 * time.Millisecond) {
 				return
 			}
 			continue
 		}
-		if t.drainTo(carrier, q) {
+		if t.drainTo(conn, carrier, q) {
 			conn.Close()
 			return // stopped
 		}
@@ -169,12 +180,13 @@ func (t *TCPTransport) peerSender(id, addr string, q chan Frame) {
 
 // drainTo sends queued frames until the connection errors or the transport stops.
 // Returns true if it stopped (vs a connection error).
-func (t *TCPTransport) drainTo(carrier *csilrpc.StreamCarrier, q chan Frame) bool {
+func (t *TCPTransport) drainTo(conn net.Conn, carrier *csilrpc.StreamCarrier, q chan Frame) bool {
 	for {
 		select {
 		case <-t.stop:
 			return true
 		case f := <-q:
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if t.sendFrame(carrier, f) != nil {
 				return false
 			}
@@ -183,15 +195,29 @@ func (t *TCPTransport) drainTo(carrier *csilrpc.StreamCarrier, q chan Frame) boo
 }
 
 func (t *TCPTransport) sendFrame(carrier *csilrpc.StreamCarrier, f Frame) error {
+	// Reject an oversize batch before allocating its contiguous wire buffer.
+	if f.Kind == FrameBatch || f.Kind == FrameSnapshot {
+		if size := frameSize(f); size > carrier.MaxFrame() {
+			err := csilrpc.ErrFrameTooLarge{Got: size, Max: carrier.MaxFrame()}
+			t.report(f.To, "send", "frame_too_large", int(f.Kind), size, err)
+			return err
+		}
+	}
 	b, err := MarshalFrame(f)
 	if err != nil {
+		t.report(f.To, "send", "encode", int(f.Kind), len(b), err)
 		return err
 	}
-	return carrier.SendFrame(b)
+	err = carrier.SendFrame(b)
+	if err != nil {
+		t.report(f.To, "send", "write", int(f.Kind), len(b), err)
+	}
+	return err
 }
 
 // acceptLoop accepts inbound connections and reads frames from each.
 func (t *TCPTransport) acceptLoop() {
+	defer logging.LogPanic()
 	for {
 		conn, err := t.ln.Accept()
 		if err != nil {
@@ -199,6 +225,7 @@ func (t *TCPTransport) acceptLoop() {
 			case <-t.stop:
 				return
 			default:
+				t.report("unknown", "receive", "accept", -1, 0, err)
 				continue
 			}
 		}
@@ -210,6 +237,7 @@ func (t *TCPTransport) acceptLoop() {
 // the transport and data frames to the engine. A FrameSubscribe turns the
 // connection into a topology-push channel.
 func (t *TCPTransport) readConn(conn net.Conn) {
+	defer logging.LogPanic()
 	// Track the connection so Close ends it. Otherwise a peer keeps writing to a
 	// connection that delivers to a stopped engine and never reconnects.
 	t.inMu.Lock()
@@ -230,22 +258,61 @@ func (t *TCPTransport) readConn(conn net.Conn) {
 	enableKeepAlive(conn)
 	carrier, err := csilrpc.NewStreamCarrierWithMaxFrame(conn, t.maxFrame)
 	if err != nil {
+		t.report("unknown", "receive", "carrier", -1, 0, err)
 		conn.Close()
 		return
 	}
 	defer conn.Close()
+	peer := "unknown"
+	reader := bufio.NewReader(conn)
+	defer t.removeSub(conn)
 	for {
-		b, err := carrier.RecvFrame()
+		header, err := reader.Peek(4)
+		if err != nil {
+			t.report(peer, "receive", "read", -1, 0, err)
+			return
+		}
+		size := uint64(binary.BigEndian.Uint32(header))
+		if size > uint64(t.maxFrame) {
+			t.report(peer, "receive", "read", -1, int(size), csilrpc.ErrFrameTooLarge{Got: int(size), Max: t.maxFrame})
+			return
+		}
+		kind := -1
+		if size > 0 {
+			header, err = reader.Peek(5)
+			if err != nil {
+				t.report(peer, "receive", "read", -1, int(size), err)
+				return
+			}
+			kind = int(header[4])
+			if FrameKind(kind) == FrameSnapshot {
+				if err = t.receiveLegacySnapshot(reader, peer, int(size)); err != nil {
+					t.report(peer, "receive", "legacy_snapshot", kind, int(size), err)
+					return
+				}
+				continue
+			}
+		}
+		b, err := csilrpc.ReadLengthPrefixed(reader, t.maxFrame)
 		if err != nil || b == nil {
-			t.removeSub(conn)
+			if err == nil {
+				err = io.EOF
+			}
+			t.report(peer, "receive", "read", kind, int(size), err)
 			return
 		}
 		f, derr := DecodeFrame(bytes.NewReader(b))
 		if derr != nil {
+			t.report(peer, "receive", "decode", kind, len(b), derr)
 			continue
 		}
 		switch f.Kind {
 		case FrameHello:
+			if _, ok := t.peerAddr[f.From]; !ok {
+				t.report(peer, "receive", "hello", int(f.Kind), len(b), errors.New("unknown peer"))
+				return
+			}
+			peer = f.From
 			t.rpcAddrMu.Lock()
 			t.rpcAddrs[f.From] = f.Addr
 			t.rpcAddrMu.Unlock()
@@ -253,6 +320,10 @@ func (t *TCPTransport) readConn(conn net.Conn) {
 			t.addSub(conn, carrier)
 			t.pushOne(carrier) // immediate current view
 		default:
+			if f.From != peer || f.To != t.self {
+				t.report(peer, "receive", "address", int(f.Kind), len(b), errors.New("frame address mismatch"))
+				continue
+			}
 			if t.engine != nil {
 				t.engine.Deliver(f)
 			}
@@ -274,6 +345,7 @@ func (t *TCPTransport) removeSub(conn net.Conn) {
 
 // pushLoop pushes topology to all subscribers whenever leadership changes.
 func (t *TCPTransport) pushLoop() {
+	defer logging.LogPanic()
 	for {
 		ch := t.engine.WatchTopology()
 		select {
@@ -349,4 +421,18 @@ func (t *TCPTransport) Close() {
 	if t.ln != nil {
 		t.ln.Close()
 	}
+}
+
+// Measure dropped frames without allocating a second payload.
+type byteCount int
+
+func (n *byteCount) Write(b []byte) (int, error) {
+	*n += byteCount(len(b))
+	return len(b), nil
+}
+
+func frameSize(f Frame) int {
+	var n byteCount
+	_ = EncodeFrame(&n, f)
+	return int(n)
 }

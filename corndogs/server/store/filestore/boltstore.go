@@ -12,6 +12,7 @@ import (
 	"time"
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
 )
@@ -37,6 +38,7 @@ var (
 // readers with a single writer, so claims serialize correctly with no
 // SKIP-LOCKED machinery and no optimistic-retry loops.
 type BoltStore struct {
+	dbMu      sync.RWMutex // protects the live handle during a snapshot swap
 	db        *bolt.DB
 	audit     *AuditLog
 	cfg       Config
@@ -96,53 +98,82 @@ func (s *BoltStore) SnapshotTo(w io.Writer) (uint64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	lsn := s.replLSN
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		_, e := tx.WriteTo(w)
 		return e
 	})
 	return lsn, err
 }
 
-// RestoreSnapshot replaces this store's entire local state with the bbolt snapshot
-// read from r, and sets the local LSN to lsn. This is the **rejoin rollback**: a
-// node that led a losing partition applied writes locally that were never
-// cluster-committed (never reached an ack quorum); rather than trying to un-apply
-// individual mutations (bbolt has no undo), it discards its diverged database
-// wholesale and re-bootstraps from the winning leader's snapshot, then tails the
-// stream from lsn. The swap is atomic (write temp, fsync, close, rename, reopen)
-// so a crash mid-restore leaves either the old or the new database, never a torn
-// one.
-func (s *BoltStore) RestoreSnapshot(r io.Reader, lsn uint64) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+// NewRestore opens the staging file for an incoming snapshot. A new transfer
+// overwrites any partial file left by an interrupted transfer.
+func (s *BoltStore) NewRestore() (*os.File, error) {
+	return os.OpenFile(filepath.Join(s.cfg.DataDir, "corndogs.bolt.restore"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+}
 
-	dbPath := filepath.Join(s.cfg.DataDir, "corndogs.bolt")
-	tmpPath := dbPath + ".restore"
-	tmp, err := os.Create(tmpPath)
+func (s *BoltStore) RestoreSnapshot(r io.Reader, lsn uint64) error {
+	return s.restoreSnapshot(r, lsn, nil)
+}
+
+func (s *BoltStore) RestoreReplica(r io.Reader, lsn, epoch uint64) error {
+	return s.restoreSnapshot(r, lsn, &epoch)
+}
+
+func (s *BoltStore) restoreSnapshot(r io.Reader, lsn uint64, epoch *uint64) error {
+	f, err := s.NewRestore()
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(tmp, r); err != nil {
-		tmp.Close()
-		os.Remove(tmpPath)
+	defer os.Remove(f.Name())
+	if _, err = io.Copy(f, r); err != nil {
+		f.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpPath)
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
+	return s.installRestore(lsn, epoch)
+}
+
+// InstallReplica atomically replaces the live database with the staged file.
+func (s *BoltStore) InstallReplica(lsn, epoch uint64) error { return s.installRestore(lsn, &epoch) }
+
+func (s *BoltStore) installRestore(lsn uint64, epoch *uint64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	dbPath := filepath.Join(s.cfg.DataDir, "corndogs.bolt")
+	tmpPath := dbPath + ".restore"
 	// Validate the snapshot opens as bbolt before we throw away the live db.
 	check, err := bolt.Open(tmpPath, 0o600, bolt.DefaultOptions)
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("restore: snapshot is not a valid bolt db: %w", err)
 	}
-	_ = check.Close()
+	if epoch != nil {
+		err = check.Update(func(tx *bolt.Tx) error {
+			meta, err := tx.CreateBucketIfNotExists(bucketMeta)
+			if err != nil {
+				return err
+			}
+			if err = putReplPosition(meta, lsn, *epoch); err != nil {
+				return err
+			}
+			return meta.Put(keyResetPending, []byte{1})
+		})
+		if err != nil {
+			check.Close()
+			return err
+		}
+	}
+	if err = check.Sync(); err != nil {
+		check.Close()
+		return err
+	}
+	if err = check.Close(); err != nil {
+		return err
+	}
 
 	opts := *bolt.DefaultOptions
 	opts.NoSync = s.cfg.Sync == SyncInterval || s.cfg.Sync == SyncNever
@@ -170,6 +201,12 @@ func (s *BoltStore) RestoreSnapshot(r io.Reader, lsn uint64) error {
 	return ensureCounts(db)
 }
 
+func (s *BoltStore) view(fn func(*bolt.Tx) error) error {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.db.View(fn)
+}
+
 // DB exposes the underlying bbolt handle for snapshot/verification use by the
 // clustering layer. Callers must not mutate it directly — writes go through the
 // store so they are captured for replication.
@@ -194,6 +231,9 @@ func (s *BoltStore) ApplyReplicated(b MutationBatch) error {
 	}
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		if err := applyBatch(tx, b); err != nil {
+			return err
+		}
+		if err := journalBatch(tx, b); err != nil {
 			return err
 		}
 		if !batchKeepsCounts(b) {
@@ -246,6 +286,9 @@ func (s *BoltStore) writeCapturing(fn func(tx *bolt.Tx) error) error {
 		if len(s.cap.muts) == 0 {
 			return nil
 		}
+		if err := journalBatch(tx, MutationBatch{LSN: lsn, Epoch: tag, Mutations: s.cap.muts}); err != nil {
+			return err
+		}
 		return putReplPosition(tx.Bucket(bucketMeta), lsn, tag)
 	})
 	if err != nil {
@@ -268,6 +311,7 @@ func (s *BoltStore) Initialize() (func(), error) {
 	if err := os.MkdirAll(s.cfg.DataDir, 0o755); err != nil {
 		return nil, err
 	}
+	// The live file lock below makes scratch cleanup exclusive.
 	opts := *bolt.DefaultOptions
 	// bbolt has no built-in periodic sync; it only knows fsync-every-commit
 	// (NoSync=false) or never (NoSync=true). So "always" and "group" both keep
@@ -278,6 +322,17 @@ func (s *BoltStore) Initialize() (func(), error) {
 	db, err := bolt.Open(filepath.Join(s.cfg.DataDir, "corndogs.bolt"), 0o600, &opts)
 	if err != nil {
 		return nil, err
+	}
+	stale, err := filepath.Glob(filepath.Join(s.cfg.DataDir, ".corndogs-snapshot-*"))
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	for _, name := range stale {
+		if err := os.Remove(name); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, b := range [][]byte{
@@ -341,6 +396,7 @@ func (s *BoltStore) Initialize() (func(), error) {
 // "interval" durability mode bounded data loss (~1s) without an fsync on the
 // hot path.
 func (s *BoltStore) syncLoop() {
+	defer logging.LogPanic()
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -348,7 +404,9 @@ func (s *BoltStore) syncLoop() {
 		case <-s.stop:
 			return
 		case <-t.C:
+			s.dbMu.RLock()
 			_ = s.db.Sync()
+			s.dbMu.RUnlock()
 		}
 	}
 }
@@ -508,7 +566,7 @@ func (s *BoltStore) SubmitTask(ctx context.Context, req *api.SubmitTaskRequest) 
 
 func (s *BoltStore) MustGetTaskStateByID(ctx context.Context, req *api.GetTaskStateByIDRequest) (*api.GetTaskStateByIDResponse, error) {
 	var out *api.Task
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		t, err := loadByUUID(tx, req.Uuid)
 		if err != nil {
 			return err
@@ -808,7 +866,7 @@ func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOu
 func (s *BoltStore) GetQueues(ctx context.Context, req *api.GetQueuesRequest) (*api.GetQueuesResponse, error) {
 	queues := []string{}
 	var count int64
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		forEachCount(tx, nil, func(q, _ string, n int64) {
 			count += n
 			// Keys are in queue order, so a new queue differs from the last one.
@@ -827,7 +885,7 @@ func (s *BoltStore) GetQueues(ctx context.Context, req *api.GetQueuesRequest) (*
 func (s *BoltStore) GetQueueTaskCounts(ctx context.Context, req *api.GetQueueTaskCountsRequest) (*api.GetQueueTaskCountsResponse, error) {
 	counts := api.StringInt64Map{}
 	var total int64
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		forEachCount(tx, nil, func(q, _ string, n int64) {
 			total += n
 			counts[q] += n
@@ -843,7 +901,7 @@ func (s *BoltStore) GetQueueTaskCounts(ctx context.Context, req *api.GetQueueTas
 func (s *BoltStore) GetTaskStateCounts(ctx context.Context, req *api.GetTaskStateCountsRequest) (*api.GetTaskStateCountsResponse, error) {
 	counts := api.StringInt64Map{}
 	var total int64
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		forEachCount(tx, []byte(req.Queue+string(rune(sep))), func(_, st string, n int64) {
 			total += n
 			counts[st] += n
@@ -858,7 +916,7 @@ func (s *BoltStore) GetTaskStateCounts(ctx context.Context, req *api.GetTaskStat
 
 func (s *BoltStore) GetQueueAndStateCounts(ctx context.Context, req *api.GetQueueAndStateCountsRequest) (*api.GetQueueAndStateCountsResponse, error) {
 	result := api.QueueAndStateCountsMap{}
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		forEachCount(tx, nil, func(q, st string, n int64) {
 			entry, ok := result[q]
 			if !ok {

@@ -274,7 +274,7 @@ func (s *BoltStore) SubmitKeyedTask(ctx context.Context, req *api.SubmitKeyedTas
 
 func (s *BoltStore) LookupSubmission(ctx context.Context, req *api.LookupSubmissionRequest) (*api.LookupSubmissionResponse, error) {
 	out := &api.LookupSubmissionResponse{}
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		rec, err := loadSubmission(tx, req.Queue, req.SubmissionKey, nowNano())
 		if err != nil || rec == nil {
 			return err
@@ -533,7 +533,7 @@ func (s *BoltStore) FinishGuardedTask(ctx context.Context, req *api.CompleteGuar
 
 func (s *BoltStore) GetGuardedTask(ctx context.Context, req *api.GetGuardedTaskRequest) (*api.GetGuardedTaskResponse, error) {
 	out := &api.GetGuardedTaskResponse{}
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		view, err := currentView(tx, req.Uuid)
 		if err != nil || view == nil {
 			return err
@@ -552,7 +552,7 @@ func (s *BoltStore) GetGuardedTask(ctx context.Context, req *api.GetGuardedTaskR
 
 func (s *BoltStore) LookupOperation(ctx context.Context, req *api.LookupOperationRequest) (*api.LookupOperationResponse, error) {
 	out := &api.LookupOperationResponse{}
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		rec, err := loadOperation(tx, req.OperationId, nowNano())
 		if err != nil || rec == nil {
 			return err

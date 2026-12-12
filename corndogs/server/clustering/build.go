@@ -7,6 +7,7 @@ import (
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/cluster"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store/filestore"
+	zlog "github.com/rs/zerolog/log"
 )
 
 // Build marks the local node as caught up when its data has a known replication
@@ -22,7 +23,13 @@ func Build(s Settings, store *filestore.BoltStore, dataDir string, tr Transport,
 	}
 	node := cluster.NewNode(s.NodeID, s.Peers, s.Election, seed, store.ReplLSN())
 	node.MarkCaughtUp()
-	return New(s.NodeID, node, store, log, tr, s.DurabilityAckCount()), nil
+	rep := New(s.NodeID, node, store, log, tr, s.DurabilityAckCount())
+	if s.ResyncOnBoot {
+		rep.needSnapshot = true
+		node.ResyncOnBoot()
+		zlog.Warn().Str("node", s.NodeID).Msg("clustering: resync requested on boot; waiting for leader snapshot")
+	}
+	return rep, nil
 }
 
 // Setup creates a clustered file store. Its replication log is in DataDir/repl.

@@ -28,7 +28,7 @@ import (
 // maxDecodeLen caps a single length-prefixed field read from the wire before its
 // bytes are allocated, so a corrupt or hostile header can't drive an oversized
 // make() ahead of the (possibly failing) read. It matches the StreamCarrier frame
-// cap (clusterMaxFrame), the largest legitimate snapshot a peer can ship.
+// cap (clusterMaxFrame). Snapshot chunks have a smaller independent limit.
 const maxDecodeLen = clusterMaxFrame
 
 func writeStr(w *bufio.Writer, s string) error {
@@ -49,6 +49,16 @@ func readStr(r io.Reader) (string, error) {
 	n := binary.BigEndian.Uint32(l[:])
 	if n == 0 {
 		return "", nil
+	}
+	switch src := r.(type) {
+	case *bytes.Reader:
+		if uint64(n) > uint64(src.Len()) {
+			return "", io.ErrUnexpectedEOF
+		}
+	case *io.LimitedReader:
+		if int64(n) > src.N {
+			return "", io.ErrUnexpectedEOF
+		}
 	}
 	if n > maxDecodeLen {
 		return "", fmt.Errorf("clustering: string length %d exceeds cap %d", n, maxDecodeLen)
@@ -141,6 +151,28 @@ func EncodeFrame(w io.Writer, f Frame) error {
 		if err := putU64(bw, f.SnapshotEpoch); err != nil {
 			return err
 		}
+	case FrameSnapshotFailed:
+		if err := binary.Write(bw, binary.BigEndian, f.Chunk); err != nil {
+			return err
+		}
+		if err := writeStr(bw, f.SnapshotError); err != nil {
+			return err
+		}
+	case FrameSnapshotNext, FrameSnapshotChunk:
+		if err := binary.Write(bw, binary.BigEndian, f.Chunk); err != nil {
+			return err
+		}
+		if f.Kind == FrameSnapshotChunk {
+			if len(f.Snapshot) > snapshotChunkSize {
+				return fmt.Errorf("oversize snapshot chunk")
+			}
+			if err := putU64(bw, uint64(len(f.Snapshot))); err != nil {
+				return err
+			}
+			if _, err := bw.Write(f.Snapshot); err != nil {
+				return err
+			}
+		}
 	case FrameHello:
 		if err := writeStr(bw, f.Addr); err != nil {
 			return err
@@ -231,6 +263,30 @@ func DecodeFrame(r io.Reader) (Frame, error) {
 		}
 		if f.SnapshotEpoch, err = readOptionalU64(r); err != nil {
 			return Frame{}, err
+		}
+	case FrameSnapshotFailed:
+		if err := binary.Read(r, binary.BigEndian, &f.Chunk); err != nil {
+			return Frame{}, unexpectedEOF(err)
+		}
+		if f.SnapshotError, err = readStr(r); err != nil {
+			return Frame{}, err
+		}
+	case FrameSnapshotNext, FrameSnapshotChunk:
+		if err := binary.Read(r, binary.BigEndian, &f.Chunk); err != nil {
+			return Frame{}, unexpectedEOF(err)
+		}
+		if f.Kind == FrameSnapshotChunk {
+			n, err := readU64(r)
+			if err != nil {
+				return Frame{}, unexpectedEOF(err)
+			}
+			if n == 0 || n > snapshotChunkSize {
+				return Frame{}, fmt.Errorf("invalid snapshot chunk length %d", n)
+			}
+			f.Snapshot = make([]byte, n)
+			if _, err := io.ReadFull(r, f.Snapshot); err != nil {
+				return Frame{}, unexpectedEOF(err)
+			}
 		}
 	case FrameHello:
 		if f.Addr, err = readStr(r); err != nil {
