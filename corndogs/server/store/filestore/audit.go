@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
+	zlog "github.com/rs/zerolog/log"
 )
 
 // AuditEvent is one append-only record of a task mutation. The audit log is the
@@ -201,4 +202,49 @@ func (a *AuditLog) Close() error {
 	_ = a.w.Flush()
 	_ = a.f.Sync()
 	return a.f.Close()
+}
+
+// Each node owns its audit files. No audit deletion enters the replication log.
+func (a *AuditLog) retentionLoop(retention time.Duration) {
+	defer logging.LogPanic()
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.stop:
+			return
+		case now := <-t.C:
+			if err := a.purgeSegments(now.Add(-retention)); err != nil {
+				zlog.Warn().Err(err).Msg("audit purge failed")
+			}
+		}
+	}
+}
+
+func (a *AuditLog) purgeSegments(cutoff time.Time) error {
+	// Rotation only increases seq. A segment below this number stays closed.
+	a.mu.Lock()
+	active := a.seq
+	a.mu.Unlock()
+	entries, err := os.ReadDir(a.dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, auditPrefix), auditSuffix))
+		if err != nil || n < 1 || n >= active || name != segmentName(n) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+			if err := os.Remove(filepath.Join(a.dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

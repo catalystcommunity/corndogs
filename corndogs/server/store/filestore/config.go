@@ -38,7 +38,9 @@ type Config struct {
 	// AuditChunkMB rolls the audit log to a new segment file once the active
 	// one reaches this many megabytes (0 = never roll; one growing file). The
 	// size is a threshold, not a hard cap — a segment may slightly exceed it.
-	AuditChunkMB int
+	AuditChunkMB     int
+	AuditRetention   time.Duration
+	CompactOnStartup bool
 	// Sync is the durability mode shared by the data store and the audit log.
 	Sync SyncMode
 	// GroupMaxBatch caps how many writes one group commit may coalesce
@@ -56,11 +58,13 @@ func LoadConfig() Config {
 		Backend: config.GetEnvOrDefault("CORNDOGS_FILESTORE_BACKEND", "bolt"),
 		DataDir: dataDir,
 		// Default the audit dir to the data dir; only differs if explicitly set.
-		AuditDir:      config.GetEnvOrDefault("CORNDOGS_FILESTORE_AUDIT_DIR", dataDir),
-		AuditEnabled:  config.GetEnvAsBoolOrDefault("CORNDOGS_FILESTORE_AUDIT_ENABLED", "true"),
-		AuditChunkMB:  config.GetEnvAsIntOrDefault("CORNDOGS_FILESTORE_AUDIT_CHUNK_MB", "250"),
-		Sync:          SyncMode(config.GetEnvOrDefault("CORNDOGS_FILESTORE_SYNC", string(SyncGroup))),
-		GroupMaxBatch: config.GetEnvAsIntOrDefault("CORNDOGS_FILESTORE_GROUP_MAX_BATCH", "0"),
-		GroupMaxDelay: config.GetEnvAsDurationOrDefault("CORNDOGS_FILESTORE_GROUP_MAX_DELAY", "0s"),
+		AuditDir:         config.GetEnvOrDefault("CORNDOGS_FILESTORE_AUDIT_DIR", dataDir),
+		AuditEnabled:     config.GetEnvAsBoolOrDefault("CORNDOGS_FILESTORE_AUDIT_ENABLED", "true"),
+		AuditRetention:   config.GetEnvAsDurationOrDefault("CORNDOGS_FILESTORE_AUDIT_RETENTION", "0"),
+		CompactOnStartup: config.GetEnvAsBoolOrDefault("CORNDOGS_FILESTORE_COMPACT_ON_STARTUP", "false"),
+		AuditChunkMB:     config.GetEnvAsIntOrDefault("CORNDOGS_FILESTORE_AUDIT_CHUNK_MB", "250"),
+		Sync:             SyncMode(config.GetEnvOrDefault("CORNDOGS_FILESTORE_SYNC", string(SyncGroup))),
+		GroupMaxBatch:    config.GetEnvAsIntOrDefault("CORNDOGS_FILESTORE_GROUP_MAX_BATCH", "0"),
+		GroupMaxDelay:    config.GetEnvAsDurationOrDefault("CORNDOGS_FILESTORE_GROUP_MAX_DELAY", "0s"),
 	}
 }

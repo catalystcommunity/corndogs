@@ -134,3 +134,24 @@ func TestAuditOverhead(t *testing.T) {
 	}
 	fmt.Println()
 }
+
+func TestAuditRetention(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	for _, name := range []string{segmentName(1), segmentName(2), segmentName(3), "audit-1.log", "audit-old.log"} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, nil, 0600))
+		if name != segmentName(2) {
+			old := now.Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(path, old, old))
+		}
+	}
+	a, err := NewAuditLog(dir, true, SyncNever, 1)
+	require.NoError(t, err)
+	defer a.Close()
+	require.NoError(t, a.purgeSegments(now.Add(-time.Hour)))
+	require.NoFileExists(t, filepath.Join(dir, segmentName(1)))
+	for _, name := range []string{segmentName(2), segmentName(3), "audit-1.log", "audit-old.log"} {
+		require.FileExists(t, filepath.Join(dir, name))
+	}
+}

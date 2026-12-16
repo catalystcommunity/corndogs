@@ -133,6 +133,9 @@ var TaskGuardPolicy = GetEnvOrDefault("CORNDOGS_TASK_GUARD_POLICY", PolicyCompat
 // receipts. A retry after this period is not deduplicated.
 var ReceiptRetention = GetEnvAsDurationOrDefault("CORNDOGS_RECEIPT_RETENTION", "1h")
 
+// ArchiveRetention limits the age of terminal tasks. Zero keeps them indefinitely.
+var ArchiveRetention = GetEnvAsDurationOrDefault("CORNDOGS_ARCHIVE_RETENTION", "0")
+
 // MinReceiptRetention keeps the retention longer than any client retry budget.
 const MinReceiptRetention = time.Minute
 
@@ -149,6 +152,9 @@ func ValidateResilience() error {
 	}
 	if ReceiptRetention < MinReceiptRetention {
 		return fmt.Errorf("CORNDOGS_RECEIPT_RETENTION must be at least %s, got %s", MinReceiptRetention, ReceiptRetention)
+	}
+	if ArchiveRetention != 0 && ArchiveRetention < ReceiptRetention {
+		return fmt.Errorf("CORNDOGS_ARCHIVE_RETENTION must be zero or at least CORNDOGS_RECEIPT_RETENTION (%s)", ReceiptRetention)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -34,4 +35,16 @@ func TestParseMaxPayloadBytes(t *testing.T) {
 
 	_, err := parseMaxPayloadBytes("not-a-number")
 	require.Error(t, err)
+}
+
+func TestArchiveRetention(t *testing.T) {
+	oldArchive, oldReceipt := ArchiveRetention, ReceiptRetention
+	defer func() { ArchiveRetention, ReceiptRetention = oldArchive, oldReceipt }()
+	ReceiptRetention = time.Hour
+	for _, ArchiveRetention = range []time.Duration{0, time.Hour, 24 * time.Hour} {
+		require.NoError(t, ValidateResilience())
+	}
+	for _, ArchiveRetention = range []time.Duration{-time.Second, time.Hour - time.Nanosecond} {
+		require.ErrorContains(t, ValidateResilience(), "CORNDOGS_ARCHIVE_RETENTION")
+	}
 }

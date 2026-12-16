@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store"
@@ -630,4 +631,50 @@ func legacyOpName(op string) string {
 		return "CancelTask"
 	}
 	return "CompleteTask"
+}
+
+func archiveKey(updated int64, id []byte) []byte {
+	t := encodeTimeAsc(updated)
+	return append(t[:], id...)
+}
+
+func (s *BoltStore) PurgeArchivedTasks(ctx context.Context, cutoff int64, limit int) (int, error) {
+	purged := 0
+	err := s.write(func(tx *bolt.Tx) error {
+		purged = 0
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var keys [][]byte
+		c := tx.Bucket(bucketArchiveExpiry).Cursor()
+		for k, _ := c.First(); k != nil && len(keys) < limit; k, _ = c.Next() {
+			if len(k) <= 8 {
+				return fmt.Errorf("invalid archive expiry key")
+			}
+			if decodeTimeAsc(k[:8]) > cutoff {
+				break
+			}
+			keys = append(keys, bytes.Clone(k))
+		}
+		for _, key := range keys {
+			id := key[8:]
+			if v := tx.Bucket(bucketArchived).Get(id); v != nil {
+				var a ArchivedTask
+				if err := json.Unmarshal(v, &a); err != nil {
+					return err
+				}
+				if a.UpdateTime == decodeTimeAsc(key[:8]) {
+					if err := s.deleteBytes(tx, bucketArchived, id); err != nil {
+						return err
+					}
+					purged++
+				}
+			}
+			if err := s.deleteBytes(tx, bucketArchiveExpiry, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return purged, err
 }

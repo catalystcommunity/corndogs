@@ -2,6 +2,7 @@ package filestore
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -239,6 +240,9 @@ func TestGuardedReplicationConvergence(t *testing.T) {
 	require.NoError(t, err)
 	_, err = leader.PurgeExpiredReceipts(ctx(), nowNano()+int64(2*time.Hour), 7)
 	require.NoError(t, err)
+	n, err := leader.PurgeArchivedTasks(ctx(), nowNano(), 4)
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
 
 	fdb, err := bolt.Open(filepath.Join(dir, "follower.bolt"), 0o600, nil)
 	require.NoError(t, err)
@@ -259,4 +263,74 @@ func TestGuardedReplicationConvergence(t *testing.T) {
 			return nil
 		})
 	}))
+}
+
+func TestArchivePurge(t *testing.T) {
+	withFakeClock(t)
+	s, closeStore := newStore(t, "bolt", SyncGroup)
+	defer closeStore()
+	submit := func() string {
+		r, err := s.SubmitTask(ctx(), &api.SubmitTaskRequest{Queue: "q"})
+		require.NoError(t, err)
+		return r.Task.Uuid
+	}
+	first, second, live := submit(), submit(), submit()
+	_, err := s.CompleteTask(ctx(), &api.CompleteTaskRequest{Uuid: first})
+	require.NoError(t, err)
+	cutoff := nowNano()
+	_, err = s.CancelTask(ctx(), &api.CancelTaskRequest{Uuid: second})
+	require.NoError(t, err)
+	n, err := s.PurgeArchivedTasks(ctx(), cutoff, 10)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	for _, id := range []string{first, second, live} {
+		r, err := s.GetGuardedTask(ctx(), &api.GetGuardedTaskRequest{Uuid: id})
+		require.NoError(t, err)
+		if id == first {
+			require.Nil(t, r.Task)
+		} else {
+			require.NotNil(t, r.Task)
+			require.Equal(t, id == second, r.Task.Terminal)
+		}
+	}
+}
+
+func TestArchiveBackfillAndCompaction(t *testing.T) {
+	dir := t.TempDir()
+	db, err := bolt.Open(filepath.Join(dir, "corndogs.bolt"), 0600, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucket(bucketArchived)
+		require.NoError(t, err)
+		for i := 0; i <= migrationBatchSize; i++ {
+			id := fmt.Sprint(i)
+			v, err := json.Marshal(ArchivedTask{UUID: id, UpdateTime: 42})
+			require.NoError(t, err)
+			require.NoError(t, b.Put([]byte(id), v))
+		}
+		return nil
+	}))
+	require.NoError(t, db.Close())
+	cfg := Config{DataDir: dir, CompactOnStartup: true, Sync: SyncAlways}
+	for _, want := range []int{migrationBatchSize, 1, 0} {
+		s := NewBoltStore(cfg)
+		closeStore, err := s.Initialize()
+		require.NoError(t, err)
+		n, err := s.PurgeArchivedTasks(ctx(), 42, migrationBatchSize)
+		closeStore()
+		require.NoError(t, err)
+		require.Equal(t, want, n)
+		cfg.CompactOnStartup = false
+	}
+}
+
+func TestArchiveFromLegacyReplicationLog(t *testing.T) {
+	s, closeStore := newStore(t, "bolt", SyncNever)
+	defer closeStore()
+	require.NoError(t, s.(*BoltStore).ApplyReplicated(MutationBatch{LSN: 1, Mutations: []Mutation{
+		{Bucket: bucketArchived, Key: []byte("old"), Value: []byte(`{"uuid":"old","update_time":17}`)},
+	}}))
+	n, err := s.PurgeArchivedTasks(ctx(), 17, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 }

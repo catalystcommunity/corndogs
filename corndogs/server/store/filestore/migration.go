@@ -110,3 +110,73 @@ func migrateTaskStorage(db *bolt.DB) error {
 		}
 	}
 }
+
+// migrateArchiveExpiry records the last indexed UUID in the same transaction
+// as each batch. An empty cursor marks a complete index.
+func migrateArchiveExpiry(db *bolt.DB) error {
+	progress := []byte("archive-expiry-cursor")
+	for {
+		done := false
+		err := db.Update(func(tx *bolt.Tx) error {
+			meta := tx.Bucket(bucketMeta)
+			if meta == nil || tx.Bucket(bucketArchived) == nil {
+				return bolt.ErrBucketNotFound
+			}
+			index, err := tx.CreateBucketIfNotExists(bucketArchiveExpiry)
+			if err != nil {
+				return err
+			}
+			resume := meta.Get(progress)
+			if resume != nil && len(resume) == 0 {
+				done = true
+				return nil
+			}
+			c := tx.Bucket(bucketArchived).Cursor()
+			k, v := c.Seek(resume)
+			if resume != nil && bytes.Equal(k, resume) {
+				k, v = c.Next()
+			}
+			for i := 1; k != nil; i++ {
+				var a ArchivedTask
+				if err := json.Unmarshal(v, &a); err != nil {
+					return err
+				}
+				if err := index.Put(archiveKey(a.UpdateTime, k), nil); err != nil {
+					return err
+				}
+				if i == migrationBatchSize {
+					return meta.Put(progress, k)
+				}
+				k, v = c.Next()
+			}
+			done = true
+			return meta.Put(progress, []byte{})
+		})
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+// A follower can receive pre-upgrade log entries after its startup migration.
+// New batches already include all index mutations.
+func indexLegacyArchives(tx *bolt.Tx, b MutationBatch) error {
+	for _, m := range b.Mutations {
+		if bytes.Equal(m.Bucket, bucketArchiveExpiry) {
+			return nil
+		}
+	}
+	for _, m := range b.Mutations {
+		if m.Delete || !bytes.Equal(m.Bucket, bucketArchived) {
+			continue
+		}
+		var a ArchivedTask
+		if err := json.Unmarshal(m.Value, &a); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketArchiveExpiry).Put(archiveKey(a.UpdateTime, m.Key), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
