@@ -534,3 +534,14 @@ func (s PostgresStore) PurgeExpiredReceipts(ctx context.Context, now int64, limi
 	}
 	return total, nil
 }
+
+func (s PostgresStore) PurgeArchivedTasks(ctx context.Context, cutoff int64, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	res := DB.WithContext(ctx).Exec(`DELETE FROM archived_tasks WHERE uuid IN (
+		SELECT uuid FROM archived_tasks WHERE update_time <= ?
+		ORDER BY update_time LIMIT ? FOR UPDATE SKIP LOCKED
+	)`, cutoff, limit)
+	return int(res.RowsAffected), res.Error
+}

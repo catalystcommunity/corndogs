@@ -86,6 +86,8 @@ The migration uses atomic batches and can continue after a restart.
 | `STORAGE_BACKEND` | `postgres` | Set to `file` to use this backend. |
 | `CORNDOGS_FILESTORE_DIR` | `./corndogs-data` | Directory holding the data file (`corndogs.bolt`). |
 | `CORNDOGS_FILESTORE_AUDIT_DIR` | = `CORNDOGS_FILESTORE_DIR` | Directory for the append-only audit segments. Point at a separate volume to isolate it. |
+| `CORNDOGS_FILESTORE_AUDIT_RETENTION` | `0` | Keep closed audit files for this Go duration. Zero keeps all files. |
+| `CORNDOGS_FILESTORE_COMPACT_ON_STARTUP` | `false` | Copy live data into a new bbolt file at each start. |
 | `CORNDOGS_FILESTORE_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `CORNDOGS_FILESTORE_AUDIT_CHUNK_MB` | `250` | Roll to a new segment file once the active one reaches this many MB (`0` = never roll). |
 | `CORNDOGS_FILESTORE_SYNC` | `group` | Durability mode (see below). |
@@ -132,8 +134,12 @@ The log is written as size-bounded segment files named `audit-000001.log`,
 `audit-000002.log`, …. The active segment rolls to the next once it reaches
 `CORNDOGS_FILESTORE_AUDIT_CHUNK_MB` (default 250 MB; `0` disables rolling). The
 size is a threshold, not a hard cap — a segment may slightly exceed it.
-Rotation bounds individual file size; total history still grows, so prune or
-ship old segments per your retention needs.
+
+Set `CORNDOGS_FILESTORE_AUDIT_RETENTION=168h` to keep closed files for seven days.
+Each node checks its audit directory every minute when the audit log is enabled.
+It deletes closed segments if their last modification time is older than the limit.
+The active file stays open even if it is older than the limit.
+Keep rotation enabled to limit growth. Use a separate audit directory for each node.
 
 By default it lives alongside the data file. Point it at its own volume with
 `CORNDOGS_FILESTORE_AUDIT_DIR` (env) or, in Helm,
@@ -177,6 +183,33 @@ transaction as the task write. See [Resilience contract](./resilience.md).
 Receipts grow with the request rate multiplied by `CORNDOGS_RECEIPT_RETENTION`.
 A background job deletes expired receipts every minute. Include the receipts
 in backups: they are part of the database.
+
+## Archive retention
+
+Both backends keep completed and canceled tasks indefinitely by default.
+Set `CORNDOGS_ARCHIVE_RETENTION` to a Go duration such as `720h` for 30 days.
+Use `0` to keep all records. A positive duration must be at least
+`CORNDOGS_RECEIPT_RETENTION` (default `1h`). The server rejects negative values.
+
+The retention period starts at completion or cancellation. Each minute,
+Corndogs deletes expired records in batches of up to 1,000. A large backlog
+can take several cycles. After deletion, a task lookup by UUID returns no task.
+Keep the archive long enough for all clients to check their results.
+An absent record does not prove that the task never ran.
+
+PostgreSQL uses the index on `archived_tasks.update_time`. On the first start
+after an upgrade, the file backend builds the `archive-expiry` index in batches.
+Allow extra time and disk space for this step, even with retention disabled.
+An interrupted build continues at the next start. Upgrade all cluster members
+together and use the same retention settings. Only the leader starts a purge.
+Followers apply the same deletions.
+
+bbolt can reuse free pages after deletion. The file size can stay the same.
+To return space to the file system, wait for the purge to finish.
+Set `CORNDOGS_FILESTORE_COMPACT_ON_STARTUP=true` and restart the server.
+Allow time and space for a second copy of the live data in the same directory.
+Corndogs writes and syncs the copy before it replaces `corndogs.bolt`.
+Remove the setting after the restart to skip the copy on subsequent starts.
 
 ## Rough performance (illustrative)
 

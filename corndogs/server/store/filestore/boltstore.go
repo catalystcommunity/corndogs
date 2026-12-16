@@ -19,13 +19,14 @@ import (
 
 // Bucket names for the bbolt backend.
 var (
-	bucketTasks     = []byte("tasks")     // ordered key -> json(Task metadata)
-	bucketGuarded   = []byte("gtasks")    // ordered key -> json(Task metadata) of guarded tasks
-	bucketByUUID    = []byte("uuid")      // uuid -> ordered key
-	bucketPayloads  = []byte("payloads")  // uuid -> opaque payload bytes
-	bucketDeadlines = []byte("deadlines") // deadline+uuid -> ordered task key
-	bucketArchived  = []byte("archived")  // uuid -> json(ArchivedTask)
-	bucketMeta      = []byte("meta")      // filestore schema metadata
+	bucketTasks         = []byte("tasks")          // ordered key -> json(Task metadata)
+	bucketGuarded       = []byte("gtasks")         // ordered key -> json(Task metadata) of guarded tasks
+	bucketByUUID        = []byte("uuid")           // uuid -> ordered key
+	bucketPayloads      = []byte("payloads")       // uuid -> opaque payload bytes
+	bucketDeadlines     = []byte("deadlines")      // deadline+uuid -> ordered task key
+	bucketArchiveExpiry = []byte("archive-expiry") // update time + UUID
+	bucketArchived      = []byte("archived")       // uuid -> json(ArchivedTask)
+	bucketMeta          = []byte("meta")           // filestore schema metadata
 	// bucketCounts (counts.go): queue+state -> live task count
 )
 
@@ -167,6 +168,10 @@ func (s *BoltStore) installRestore(lsn uint64, epoch *uint64) error {
 			return err
 		}
 	}
+	if err = migrateArchiveExpiry(check); err != nil {
+		check.Close()
+		return err
+	}
 	if err = check.Sync(); err != nil {
 		check.Close()
 		return err
@@ -231,6 +236,9 @@ func (s *BoltStore) ApplyReplicated(b MutationBatch) error {
 	}
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		if err := applyBatch(tx, b); err != nil {
+			return err
+		}
+		if err := indexLegacyArchives(tx, b); err != nil {
 			return err
 		}
 		if err := journalBatch(tx, b); err != nil {
@@ -308,6 +316,9 @@ func (s *BoltStore) writeCapturing(fn func(tx *bolt.Tx) error) error {
 func NewBoltStore(cfg Config) *BoltStore { return &BoltStore{cfg: cfg} }
 
 func (s *BoltStore) Initialize() (func(), error) {
+	if s.cfg.AuditRetention < 0 {
+		return nil, fmt.Errorf("CORNDOGS_FILESTORE_AUDIT_RETENTION must be nonnegative")
+	}
 	if err := os.MkdirAll(s.cfg.DataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -347,6 +358,7 @@ func (s *BoltStore) Initialize() (func(), error) {
 			bucketSubmissions,
 			bucketOperations,
 			bucketReceiptExpiry,
+			bucketArchiveExpiry,
 		} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
@@ -362,9 +374,21 @@ func (s *BoltStore) Initialize() (func(), error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migrateArchiveExpiry(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := ensureCounts(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if s.cfg.CompactOnStartup {
+		compacted, err := s.compactLive(db)
+		db.Close()
+		if err != nil {
+			return nil, err
+		}
+		db = compacted
 	}
 	audit, err := NewAuditLog(s.cfg.AuditDir, s.cfg.AuditEnabled, s.cfg.Sync, s.cfg.AuditChunkMB)
 	if err != nil {
@@ -372,6 +396,9 @@ func (s *BoltStore) Initialize() (func(), error) {
 		return nil, err
 	}
 	s.db, s.audit = db, audit
+	if s.cfg.AuditEnabled && s.cfg.AuditRetention > 0 {
+		go audit.retentionLoop(s.cfg.AuditRetention)
+	}
 	if s.cfg.Sync == SyncInterval {
 		s.stop = make(chan struct{})
 		go s.syncLoop()
@@ -775,11 +802,11 @@ func (s *BoltStore) archiveTask(tx *bolt.Tx, t *Task, terminalState, op string) 
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Bucket(bucketArchived).Put([]byte(a.UUID), val); err != nil {
+	if err := s.putBytes(tx, bucketArchived, []byte(a.UUID), val); err != nil {
 		return nil, err
 	}
-	if s.cap != nil {
-		s.cap.put(bucketArchived, []byte(a.UUID), val)
+	if err := s.putBytes(tx, bucketArchiveExpiry, archiveKey(a.UpdateTime, []byte(a.UUID)), nil); err != nil {
+		return nil, err
 	}
 	if err := s.deleteTask(tx, t); err != nil {
 		return nil, err

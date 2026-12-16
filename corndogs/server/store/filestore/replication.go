@@ -392,4 +392,5 @@ var bucketsForReplication = [][]byte{
 	bucketSubmissions,
 	bucketOperations,
 	bucketReceiptExpiry,
+	bucketArchiveExpiry,
 }

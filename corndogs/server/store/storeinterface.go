@@ -39,6 +39,8 @@ type Store interface {
 	// PurgeExpiredReceipts deletes at most limit receipts that expired before
 	// now (Unix nanoseconds) and returns the number deleted.
 	PurgeExpiredReceipts(ctx context.Context, now int64, limit int) (int, error)
+	// PurgeArchivedTasks deletes up to limit terminal tasks at or before cutoff (Unix nanoseconds).
+	PurgeArchivedTasks(ctx context.Context, cutoff int64, limit int) (int, error)
 }
 
 func SetStore(store Store) {

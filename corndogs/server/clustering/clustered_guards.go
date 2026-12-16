@@ -59,3 +59,9 @@ func (c *ClusteredStore) PurgeExpiredReceipts(ctx context.Context, now int64, li
 	err := c.propose(func() (e error) { n, e = c.local.PurgeExpiredReceipts(ctx, now, limit); return })
 	return n, err
 }
+
+func (c *ClusteredStore) PurgeArchivedTasks(ctx context.Context, cutoff int64, limit int) (int, error) {
+	var n int
+	err := c.propose(func() (e error) { n, e = c.local.PurgeArchivedTasks(ctx, cutoff, limit); return })
+	return n, err
+}

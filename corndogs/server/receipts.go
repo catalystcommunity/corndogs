@@ -25,6 +25,7 @@ func logResiliencePolicy() {
 	zlog.Log().Str("server_version", config.Version).
 		Str("submission_key_policy", config.SubmissionKeyPolicy).
 		Str("task_guard_policy", config.TaskGuardPolicy).
+		Str("archive_retention", config.ArchiveRetention.String()).
 		Str("receipt_retention", config.ReceiptRetention.String()).
 		Msg("resilience policy (compatibility accepts released clients without submission keys or task guards; set required after all clients use the resilience operations)")
 }
@@ -45,6 +46,9 @@ func startReceiptPurge(interval time.Duration) (stop func()) {
 				return
 			case <-t.C:
 				purgeExpiredReceipts()
+				if config.ArchiveRetention > 0 {
+					purgeArchivedTasks(time.Now().Add(-config.ArchiveRetention).UnixNano())
+				}
 			}
 		}
 	}()
@@ -54,7 +58,7 @@ func startReceiptPurge(interval time.Duration) (stop func()) {
 func purgeExpiredReceipts() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	for {
+	for ctx.Err() == nil {
 		n, err := store.AppStore.PurgeExpiredReceipts(ctx, time.Now().UnixNano(), receiptPurgeBatch)
 		if err != nil {
 			if !errors.Is(err, clustering.ErrNotLeader) {
@@ -63,6 +67,23 @@ func purgeExpiredReceipts() {
 			return
 		}
 		metrics.CountPurged(n)
+		if n < receiptPurgeBatch {
+			return
+		}
+	}
+}
+
+func purgeArchivedTasks(cutoff int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		n, err := store.AppStore.PurgeArchivedTasks(ctx, cutoff, receiptPurgeBatch)
+		if err != nil {
+			if !errors.Is(err, clustering.ErrNotLeader) {
+				zlog.Warn().Err(err).Msg("archive purge failed")
+			}
+			return
+		}
 		if n < receiptPurgeBatch {
 			return
 		}
