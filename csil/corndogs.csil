@@ -151,6 +151,7 @@ GetQueueAndStateCountsResponse = {
 ;;   6 operation conflict (same operation_id, different request)
 ;;   7 task not found
 ;;   8 claim superseded (a replayed claim no longer holds the task)
+;;   9 permission denied (the credential does not allow this operation)
 ;; ---------------------------------------------------------------------------
 
 GetServerInfoRequest = {}

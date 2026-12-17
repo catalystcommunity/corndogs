@@ -46,11 +46,11 @@ CORNDOGS_CARRIERS[dart]="lib/transport.dart README.md"
 CORNDOGS_CARRIERS[java]="src/main/java/csilgen/generated/TcpTransport.java README.md"
 CORNDOGS_CARRIERS[kotlin]="src/main/kotlin/community/catalyst/csilgen/generated/TcpTransport.kt README.md"
 CORNDOGS_CARRIERS[ruby]="lib/transport.rb README.md"
-CORNDOGS_CARRIERS[elixir]="lib/transport.ex README.md"
-CORNDOGS_CARRIERS[c]="transport.h transport.c README.md"
+CORNDOGS_CARRIERS[elixir]="mix.exs lib/transport.ex README.md"
+CORNDOGS_CARRIERS[c]="corndogs_tls.h transport.h transport.c README.md"
 CORNDOGS_CARRIERS[zig]="transport.zig README.md"
-CORNDOGS_CARRIERS[ocaml]="lib/transport.ml README.md lib/dune"
-CORNDOGS_CARRIERS[swift]="Sources/Corndogs/Transport.swift README.md"
+CORNDOGS_CARRIERS[ocaml]="lib/tls_stubs.c lib/transport.ml README.md lib/dune"
+CORNDOGS_CARRIERS[swift]="Package.swift Sources/PeerTLS/peer.c Sources/Corndogs/Transport.swift README.md"
 # These files also contain the changes that expose their TCP transports.
 
 for lang in "${LANGUAGES[@]}"; do
@@ -72,6 +72,12 @@ for lang in "${LANGUAGES[@]}"; do
     fi
   done
   rm -rf "${bak}"
+done
+
+# Keep each native package self-contained.
+for target in zig ocaml/lib swift/Sources/PeerTLS/include; do
+  mkdir -p "${OUT}/$target"
+  cp "${OUT}/c/corndogs_tls.h" "${OUT}/$target/"
 done
 
 # The server imports the generated Go module through a local replace directive.

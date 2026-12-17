@@ -49,7 +49,12 @@ private fun splitAddr(addr: String): Pair<String, Int> {
 class TcpTransport(
     addr: String,
     private val connectTimeoutMillis: Int = 5_000,
+    private val tokenFile: java.io.File?,
+    private val tls: javax.net.ssl.SSLContext? = null,
 ) : Transport {
+    constructor(addr: String, connectTimeoutMillis: Int = 5_000) :
+        this(addr, connectTimeoutMillis, null, null)
+
     private val host: String
     private val port: Int
 
@@ -74,15 +79,42 @@ class TcpTransport(
         if (closed) throw TransportError("corndogs: transport closed")
         val s = socket
         if (s != null && !s.isClosed) return input!! to output!!
-        val newSocket = Socket()
-        newSocket.tcpNoDelay = true
-        newSocket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
-        val newInput = DataInputStream(newSocket.getInputStream())
-        val newOutput = DataOutputStream(newSocket.getOutputStream())
-        socket = newSocket
-        input = newInput
-        output = newOutput
-        return newInput to newOutput
+        var newSocket: Socket = Socket()
+        try {
+            newSocket.tcpNoDelay = true
+            newSocket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
+            if (tokenFile != null || tls != null) {
+                val factory = (tls ?: javax.net.ssl.SSLContext.getDefault()).socketFactory
+                val secure = factory.createSocket(newSocket, host, port, true) as javax.net.ssl.SSLSocket
+                newSocket = secure
+                secure.sslParameters = secure.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                secure.soTimeout = connectTimeoutMillis
+                secure.startHandshake()
+            }
+            val newInput = DataInputStream(newSocket.getInputStream())
+            val newOutput = DataOutputStream(newSocket.getOutputStream())
+            if (tokenFile != null) {
+                val hello = CborValue.CMap(listOf(
+                    CborValue.CText("v") to CborValue.CUint(1uL),
+                    CborValue.CText("service") to CborValue.CText("CorndogsService"),
+                    CborValue.CText("op") to CborValue.CText("\$hello"),
+                    CborValue.CText("id") to CborValue.CUint(0uL),
+                    CborValue.CText("auth") to CborValue.CText(tokenFile.readText().trim()),
+                    CborValue.CText("payload") to CborValue.CTag(TAG_ENCODED_CBOR, CborValue.CBytes(ByteArray(0))),
+                ))
+                writeFrame(newOutput, CsilCbor.encode(hello))
+                if (readFrame(newInput)?.let { parseResponse(it).variant } != "\$authenticated")
+                    throw IOException("authentication failed")
+            }
+            newSocket.soTimeout = 0
+            socket = newSocket
+            input = newInput
+            output = newOutput
+            return newInput to newOutput
+        } catch (e: Exception) {
+            newSocket.close()
+            throw e
+        }
     }
 
     private fun reset() {

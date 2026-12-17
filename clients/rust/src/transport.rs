@@ -236,6 +236,7 @@ impl Write for Conn {
 /// ```
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
+    token_file: Option<std::path::PathBuf>,
     connect_timeout: Duration,
     io_timeout: Option<Duration>,
     #[cfg(feature = "tls")]
@@ -249,10 +250,18 @@ impl Default for ConnectOptions {
 }
 
 impl ConnectOptions {
+    /// Reads the bearer token when a verified TLS connection opens.
+    #[cfg(feature = "tls")]
+    pub fn token_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.token_file = Some(path.into());
+        self
+    }
+
     /// Makes options with a 5 second connect timeout, no I/O timeout, and no
     /// TLS.
     pub fn new() -> Self {
         Self {
+            token_file: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: None,
             #[cfg(feature = "tls")]
@@ -373,6 +382,7 @@ impl HeartbeatHandle {
 }
 
 struct TransportInner {
+    token_file: Option<std::path::PathBuf>,
     seeds: Vec<String>,
     connect_timeout: Duration,
     io_timeout: Option<Duration>,
@@ -452,6 +462,19 @@ impl TransportInner {
                 )));
             }
         }
+        if let Some(path) = &self.token_file {
+            let denied = || ClientError::Transport("corndogs: authentication failed".into());
+            let secret = std::fs::read_to_string(path).map_err(err)?;
+            let hello = encode_with_auth(0, "CorndogsService", "$hello", &[], Some(secret.trim()));
+            write_frame(&mut stream, &hello).map_err(err)?;
+            let frame = read_frame(&mut stream).map_err(err)?.ok_or_else(denied)?;
+            let val = decode_cbor(&frame).map_err(|_| denied())?;
+            check_id(&val, 0).map_err(|_| denied())?;
+            let ack = parse_response(&val).map_err(|_| denied())?;
+            if ack.variant.as_deref() != Some("$authenticated") {
+                return Err(denied());
+            }
+        }
         Ok(Conn::Tls(Box::new(stream)))
     }
 
@@ -497,7 +520,8 @@ impl TransportInner {
                     (err, None)
                 }
             };
-            let known_leader = redirect.filter(|addr| !addr.is_empty() && addr != &state.target);
+            let known_leader = redirect.filter(|addr| !addr.is_empty() && addr != &state.target
+                && (self.token_file.is_none() || self.seeds.contains(addr)));
             let backoff = known_leader.is_none();
             if let Some(addr) = known_leader {
                 state.target = addr;
@@ -625,7 +649,12 @@ impl Transport {
             Some(t) => Some(t.resolve()?),
             None => None,
         };
+        #[cfg(feature = "tls")]
+        if opts.token_file.is_some() && tls.is_none() {
+            return Err(ClientError::Transport("authentication requires TLS".into()));
+        }
         let inner = TransportInner {
+            token_file: opts.token_file,
             connect_timeout: opts.connect_timeout,
             io_timeout: opts.io_timeout,
             #[cfg(feature = "tls")]
@@ -741,8 +770,16 @@ impl std::fmt::Debug for Transport {
 // --- envelope + framing --------------------------------------------------
 
 fn encode_request(id: u64, service: &str, op: &str, req: &[u8]) -> Vec<u8> {
+    encode_with_auth(id, service, op, req, None)
+}
+
+fn encode_with_auth(id: u64, service: &str, op: &str, req: &[u8], token: Option<&str>) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + service.len() + op.len() + req.len());
-    write_head(5, 5, &mut out); // map, 5 pairs
+    write_head(5, if token.is_some() { 6 } else { 5 }, &mut out);
+    if let Some(token) = token {
+        write_text(&mut out, "auth");
+        write_text(&mut out, token);
+    }
     write_text(&mut out, "v");
     write_uint(&mut out, 1);
     write_text(&mut out, "service");

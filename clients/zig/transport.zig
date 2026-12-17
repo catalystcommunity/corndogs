@@ -25,6 +25,33 @@ const types = @import("types.gen.zig");
 const TAG_ENCODED_CBOR: u64 = 24;
 /// Control-plane heartbeat: service/op the server always understands, even before
 /// any application service is registered. Never collides with an app op.
+const use_tls = @hasDecl(@import("root"), "corndogs_tls") and @import("root").corndogs_tls;
+const tls = if (use_tls) @cImport({ @cInclude("corndogs_tls.h"); }) else struct {};
+
+const Channel = struct {
+    raw: std.net.Stream,
+    secure: ?*anyopaque,
+    fn read(self: Channel, buf: []u8) TransportError!usize {
+        if (use_tls) if (self.secure) |ssl| {
+            const n = tls.cd_tls_read(ssl, buf.ptr, @intCast(buf.len));
+            if (n <= 0) return error.ConnectionClosed;
+            return @intCast(n);
+        };
+        return self.raw.read(buf);
+    }
+    fn writeAll(self: Channel, buf: []const u8) TransportError!void {
+        if (use_tls) if (self.secure) |ssl| {
+            if (tls.cd_tls_write(ssl, buf.ptr, @intCast(buf.len)) != buf.len) return error.ConnectionClosed;
+            return;
+        };
+        try self.raw.writeAll(buf);
+    }
+    fn close(self: Channel) void {
+        if (use_tls) tls.cd_tls_free(self.secure);
+        self.raw.close();
+    }
+};
+
 const CONTROL_SERVICE = "CorndogsService";
 const OP_PING = "$ping";
 /// Frame size guard: refuse to send/receive a frame bigger than this.
@@ -45,6 +72,8 @@ pub const ServiceError = types.ServiceError;
 /// begins (single-in-flight, so that's the next line of caller code in the common
 /// case); they are reset at the start of every call.
 pub const TransportError = error{
+    AuthenticationFailed,
+    TLSNotCompiled,
     InvalidAddress,
     Closed,
     ConnectionClosed,
@@ -67,7 +96,9 @@ pub const Transport = struct {
     port: u16,
 
     mutex: std.Thread.Mutex = .{},
-    stream: ?std.net.Stream = null,
+    stream: ?Channel = null,
+    token_file: ?[:0]const u8 = null,
+    ca_file: ?[:0]const u8 = null,
     next_id: u64 = 0,
     closed: bool = false,
 
@@ -88,10 +119,15 @@ pub const Transport = struct {
     /// thread-safe allocator (e.g. a `GeneralPurposeAllocator`, `page_allocator`, or
     /// `c_allocator`) if you'll call `startHeartbeat`.
     pub fn connect(allocator: std.mem.Allocator, addr: []const u8) !Transport {
+        return connectOptions(allocator, addr, null, null);
+    }
+
+    /// The caller retains both file paths until close.
+    pub fn connectOptions(allocator: std.mem.Allocator, addr: []const u8, token_file: ?[:0]const u8, ca_file: ?[:0]const u8) !Transport {
         const parsed = try splitAddr(addr);
         const host_owned = try allocator.dupe(u8, parsed.host);
         errdefer allocator.free(host_owned);
-        var self = Transport{ .alloc = allocator, .host = host_owned, .port = parsed.port };
+        var self = Transport{ .token_file = token_file, .ca_file = ca_file, .alloc = allocator, .host = host_owned, .port = parsed.port };
         _ = try self.ensureConn();
         return self;
     }
@@ -102,21 +138,31 @@ pub const Transport = struct {
         return .{ .ptr = self, .call = callThunk, .call_reply = callReplyThunk };
     }
 
-    fn ensureConn(self: *Transport) !std.net.Stream {
+    fn ensureConn(self: *Transport) !Channel {
         if (self.closed) return TransportError.Closed;
         if (self.stream) |s| return s;
         const s = try std.net.tcpConnectToHost(self.alloc, self.host, self.port);
         setNoDelay(s);
-        self.stream = s;
+        errdefer s.close();
+        var channel = Channel{ .raw = s, .secure = null };
+        if (self.token_file != null or self.ca_file != null) {
+            if (!use_tls) return error.TLSNotCompiled;
+            const host = try self.alloc.dupeZ(u8, self.host);
+            defer self.alloc.free(host);
+            channel.secure = tls.cd_tls_open(s.handle, host.ptr,
+                if (self.ca_file) |ca| ca.ptr else null,
+                if (self.token_file) |path| path.ptr else null) orelse return error.AuthenticationFailed;
+        }
+        self.stream = channel;
         self.next_id = 0;
-        return s;
+        return channel;
     }
 
     /// Closes and forgets the current connection (if it's still `bad`) so the next
     /// call re-dials. Idempotent w.r.t. a connection that was already replaced.
-    fn teardown(self: *Transport, bad: std.net.Stream) void {
+    fn teardown(self: *Transport, bad: Channel) void {
         if (self.stream) |cur| {
-            if (cur.handle == bad.handle) {
+            if (cur.raw.handle == bad.raw.handle) {
                 cur.close();
                 self.stream = null;
             }
@@ -316,7 +362,7 @@ fn splitAddr(addr: []const u8) !Addr {
 
 // ===== framing: 4-byte big-endian length prefix =====
 
-fn writeFrame(stream: std.net.Stream, payload: []const u8) TransportError!void {
+fn writeFrame(stream: anytype, payload: []const u8) TransportError!void {
     if (payload.len > MAX_FRAME) return TransportError.FrameTooLarge;
     var prefix: [4]u8 = undefined;
     std.mem.writeInt(u32, &prefix, @intCast(payload.len), .big);
@@ -327,7 +373,7 @@ fn writeFrame(stream: std.net.Stream, payload: []const u8) TransportError!void {
 /// Reads exactly one length-prefixed frame. Returns a zero-length slice on a clean
 /// EOF seen before any bytes of the next frame (the caller treats that as the
 /// connection having closed).
-fn readFrame(alloc: std.mem.Allocator, stream: std.net.Stream) TransportError![]u8 {
+fn readFrame(alloc: std.mem.Allocator, stream: anytype) TransportError![]u8 {
     var prefix: [4]u8 = undefined;
     const got = try readFull(stream, &prefix);
     if (got == 0) return alloc.alloc(u8, 0); // clean EOF between frames
@@ -345,7 +391,7 @@ fn readFrame(alloc: std.mem.Allocator, stream: std.net.Stream) TransportError![]
 
 /// Reads until `buf` is full or the peer closes; returns the number of bytes
 /// actually read (`< buf.len` only on a closed connection).
-fn readFull(stream: std.net.Stream, buf: []u8) TransportError!usize {
+fn readFull(stream: anytype, buf: []u8) TransportError!usize {
     var got: usize = 0;
     while (got < buf.len) {
         const n = try stream.read(buf[got..]);

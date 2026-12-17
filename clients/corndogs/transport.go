@@ -50,6 +50,8 @@ type StreamTransport struct {
 	// TLSConfig, when set, makes each dial a TLS connection. A nil RootCAs uses
 	// the system roots. An empty ServerName uses the host part of Addr.
 	TLSConfig *tls.Config
+	// Token supplies a bearer credential on each new verified TLS connection.
+	Token func() (string, error)
 
 	mu      sync.Mutex // guards conn, pending, nextID, closed
 	conn    net.Conn
@@ -117,10 +119,49 @@ func (t *StreamTransport) ensureConn() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if t.Token != nil {
+		if t.TLSConfig == nil || t.TLSConfig.InsecureSkipVerify {
+			conn.Close()
+			return nil, fmt.Errorf("authentication requires verified TLS")
+		}
+		conn.SetDeadline(time.Now().Add(t.dialTimeout()))
+		if err := authenticate(conn, t.Token); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		conn.SetDeadline(time.Time{})
+	}
 	t.conn = conn
 	t.pending = map[uint64]chan rpcResult{}
 	go t.readLoop(conn)
 	return conn, nil
+}
+
+func authenticate(conn net.Conn, token func() (string, error)) error {
+	secret, err := token()
+	if err != nil || secret == "" {
+		return fmt.Errorf("missing Corndogs credential")
+	}
+	env := cborEncode(cborMap{
+		{key: cborText("v"), val: cborUint(1)},
+		{key: cborText("service"), val: cborText("CorndogsService")},
+		{key: cborText("op"), val: cborText("$hello")},
+		{key: cborText("auth"), val: cborText(secret)},
+		{key: cborText("id"), val: cborUint(0)},
+		{key: cborText("payload"), val: cborTag{num: tagEncodedCBOR, inner: cborBytes{}}},
+	})
+	if err := writeFrame(conn, env, 4096); err != nil {
+		return err
+	}
+	frame, err := readFrame(conn, 4096)
+	if err != nil {
+		return err
+	}
+	id, reply, err := parseResponse(frame)
+	if err != nil || id != 0 || reply.Variant == nil || *reply.Variant != "$authenticated" {
+		return &TransportStatusError{Status: statusUnauthenticated, Message: "Corndogs authentication failed"}
+	}
+	return nil
 }
 
 // teardown closes the given connection (if it is still current) and fails all
@@ -207,6 +248,10 @@ func (t *StreamTransport) maxAttempts() int {
 // bytes. A ServiceError, an unsupported operation, and a canceled context are
 // final.
 func retryable(op string, err error) bool {
+	var status *TransportStatusError
+	if errors.As(err, &status) && status.Status == statusUnauthenticated {
+		return false
+	}
 	if _, ok := ServiceErrorCode(err); ok {
 		return false
 	}

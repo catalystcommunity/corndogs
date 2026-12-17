@@ -27,6 +27,30 @@ go run . submit-task --queue myqueue --current-state submitted
 
 Run `go run . --help` to see all commands and flags.
 
+## Secure the server
+
+RPC authentication and cluster TLS are off by default. The default sweep clock is `client`.
+Set `CORNDOGS_SWEEP_CLOCK=server` to use the server clock for timeout checks.
+Set `CORNDOGS_TLS_CERT_FILE` and `CORNDOGS_TLS_KEY_FILE` for RPC TLS.
+
+Run `umask 077`. Run `corndogs generate-token > token 2> digest`.
+Give the token to the client. Put the digest in a YAML file.
+
+```yaml
+version: 1
+tokens:
+  - name: coordinator
+    sha256: "<replace with the digest>"
+    scopes: [client, sweeper]
+```
+
+Set `CORNDOGS_AUTH_TOKEN_FILE` to the file path. To rotate a credential, add the new digest first.
+Reconnect the clients with the new token. Then remove the old digest.
+The server checks the file every 10 seconds and on SIGHUP.
+The HTTP endpoints for health, metrics and cluster status remain unauthenticated.
+
+See [security settings](docs/security.md) for scopes, peer mutual TLS, Helm values and upgrade instructions.
+
 ## Use a generated client
 
 The [`clients`](./clients) directory contains clients for Go, Python, Rust,

@@ -10,6 +10,8 @@ defmodule Corndogs.MixProject do
     ]
   end
 
+  def application, do: [extra_applications: [:ssl]]
+
   defp deps do
     []
   end

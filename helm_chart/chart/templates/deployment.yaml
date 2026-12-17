@@ -1,3 +1,6 @@
+{{- $peerTLS := .Values.peerTLS | default dict -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $sweep := .Values.sweep | default dict -}}
 {{- include "corndogs.validateStorage" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -57,6 +60,34 @@ spec:
               value: {{ .Values.appconfig.prometheusEnabled | quote }}
             - name: CORNDOGS_MAX_PAYLOAD_BYTES
               value: {{ .Values.appconfig.maxPayloadBytes | quote }}
+            - name: CORNDOGS_SWEEP_CLOCK
+              value: {{ $sweep.clock | default "client" | quote }}
+            - name: CORNDOGS_SWEEP_MAX_FUTURE_SKEW
+              value: {{ $sweep.maxFutureSkew | default "5s" | quote }}
+            {{- if $auth.secretName }}
+            - name: CORNDOGS_AUTH_TOKEN_FILE
+              value: /etc/corndogs/auth/tokens.yaml
+            - name: CORNDOGS_AUTH_RELOAD_INTERVAL
+              value: {{ $auth.reloadInterval | default "10s" | quote }}
+            - name: CORNDOGS_ALLOW_INSECURE_AUTH
+              value: {{ $auth.allowInsecure | default false | quote }}
+            {{- end }}
+            {{- if $peerTLS.secretName }}
+            - name: CORNDOGS_CLUSTER_ENABLED
+              value: "true"
+            - name: CORNDOGS_CLUSTER_NODE_ID
+              value: {{ $peerTLS.nodeID | quote }}
+            - name: CORNDOGS_CLUSTER_PEERS
+              value: {{ $peerTLS.peers | quote }}
+            - name: CORNDOGS_CLUSTER_RPC_ADVERTISE
+              value: {{ $peerTLS.rpcAdvertise | quote }}
+            - name: CORNDOGS_CLUSTER_TLS_CERT_FILE
+              value: /etc/corndogs/peer/tls.crt
+            - name: CORNDOGS_CLUSTER_TLS_KEY_FILE
+              value: /etc/corndogs/peer/tls.key
+            - name: CORNDOGS_CLUSTER_TLS_CA_FILE
+              value: /etc/corndogs/peer/ca.crt
+            {{- end }}
             - name: STORAGE_BACKEND
               value: {{ .Values.storage.backend | quote }}
             - name: CORNDOGS_SUBMISSION_KEY_POLICY
@@ -174,8 +205,18 @@ spec:
             failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if or (eq .Values.storage.backend "file") .Values.tls.enabled }}
+          {{- if or (eq .Values.storage.backend "file") .Values.tls.enabled $auth.secretName $peerTLS.secretName }}
           volumeMounts:
+            {{- if $peerTLS.secretName }}
+            - name: peer
+              mountPath: /etc/corndogs/peer
+              readOnly: true
+            {{- end }}
+            {{- if $auth.secretName }}
+            - name: auth
+              mountPath: /etc/corndogs/auth
+              readOnly: true
+            {{- end }}
             {{- if eq .Values.storage.backend "file" }}
             - name: data
               mountPath: {{ .Values.storage.file.dir }}
@@ -192,8 +233,18 @@ spec:
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or (eq .Values.storage.backend "file") .Values.tls.enabled }}
+      {{- if or (eq .Values.storage.backend "file") .Values.tls.enabled $auth.secretName $peerTLS.secretName }}
       volumes:
+        {{- if $peerTLS.secretName }}
+        - name: peer
+          secret:
+            secretName: {{ $peerTLS.secretName | quote }}
+        {{- end }}
+        {{- if $auth.secretName }}
+        - name: auth
+          secret:
+            secretName: {{ $auth.secretName | quote }}
+        {{- end }}
         {{- if .Values.tls.enabled }}
         - name: tls
           secret:

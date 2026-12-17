@@ -141,6 +141,34 @@ tls:
   caKey: ""
   serverName: ""
 
+# Set secretName to the name of a Secret with a tokens.yaml key.
+# Use a version 1 YAML file. Each item in tokens needs name, sha256 and scopes.
+# Run "umask 077" and "corndogs generate-token > token" to get the token
+# and its digest. Put only the digest in sha256. See docs/security.md.
+# To rotate a token, add the new digest, update clients, then remove the old digest.
+auth:
+  secretName: ""
+  reloadInterval: 10s
+  # Use this option only for local development.
+  allowInsecure: false
+  # If the timeout CronJob runs, give it a separate Secret with a token key.
+  # Grant this token the sweeper scope.
+  timeoutSecretName: ""
+
+# Select client, server or bounded. Only bounded uses maxFutureSkew.
+sweep:
+  clock: client
+  maxFutureSkew: 5s
+
+# Use one file store release for each cluster member. The Secret must
+# contain tls.crt, tls.key and ca.crt. The DNS name must match nodeID.
+# List every member as ID=HOST:5090. Use the same list on each member.
+peerTLS:
+  secretName: ""
+  nodeID: ""
+  peers: ""
+  rpcAdvertise: ""
+
 # resilience sets the admission policy of the resilience contract (server
 # 0.8.0 and later). See docs/resilience.md.
 #   submissionKeyPolicy : "compatibility" accepts legacy SubmitTask (no key).

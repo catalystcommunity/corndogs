@@ -20,6 +20,8 @@ client owns (de)serialization. Dependency-free (uses the package's own CBOR code
 from __future__ import annotations
 
 import socket
+import ssl
+from pathlib import Path
 import struct
 import threading
 import time
@@ -95,12 +97,28 @@ def _reply_payload(variant: Optional[str], payload: bytes) -> bytes:
     return payload
 
 
+def _hello(path: str) -> bytes:
+    token = Path(path).read_text().strip()
+    if not token:
+        raise TransportError("empty credential")
+    return cbor_encode({"v": 1, "service": "CorndogsService", "op": "$hello",
+                        "id": 0, "auth": token, "payload": CborTag(24, b"")})
+
+
+def _check_auth(frame: Optional[bytes]) -> None:
+    if not frame or _parse_response(frame)[0] != "$authenticated":
+        raise TransportError("authentication failed")
+
+
 class TcpTransport:
     """Sync CSIL-RPC transport over one persistent TCP connection. Calls are
     serialized (one in flight); the connection re-dials on failure. Thread-safe.
     Implements the generated ``Transport`` protocol (``call``)."""
 
-    def __init__(self, addr: str, connect_timeout: float = 5.0) -> None:
+    def __init__(self, addr: str, connect_timeout: float = 5.0, *,
+                 token_file: Optional[str] = None, ca_file: Optional[str] = None) -> None:
+        self._token = token_file
+        self._tls = ssl.create_default_context(cafile=ca_file) if token_file is not None or ca_file is not None else None
         self._host, self._port = _split_addr(addr)
         self._timeout = connect_timeout
         self._lock = threading.Lock()
@@ -112,6 +130,15 @@ class TcpTransport:
         if self._sock is None:
             s = socket.create_connection((self._host, self._port), self._timeout)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                if self._tls:
+                    s = self._tls.wrap_socket(s, server_hostname=self._host)
+                if self._token is not None:
+                    _write_frame(s, _hello(self._token))
+                    _check_auth(_read_frame(s))
+            except BaseException:
+                s.close()
+                raise
             self._sock = s
         return self._sock
 

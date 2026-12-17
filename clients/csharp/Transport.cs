@@ -68,7 +68,7 @@ internal static class CsilRpcWire
         return (addr[..idx], int.Parse(addr[(idx + 1)..]));
     }
 
-    internal static byte[] BuildEnvelope(string service, string op, ulong id, byte[] request)
+    internal static byte[] BuildEnvelope(string service, string op, ulong id, byte[] request, string? token = null)
     {
         var entries = new (CborValue Key, CborValue Value)[]
         {
@@ -78,7 +78,34 @@ internal static class CsilRpcWire
             (new CborValue.Text("id"), new CborValue.Uint(id)),
             (new CborValue.Text("payload"), new CborValue.Tag(TagEncodedCbor, new CborValue.Bytes(request))),
         };
+        if (token != null) {
+            Array.Resize(ref entries, entries.Length + 1);
+            entries[^1] = (new CborValue.Text("auth"), new CborValue.Text(token));
+        }
         return Cbor.Encode(new CborValue.Map(entries));
+    }
+
+    internal static async System.Threading.Tasks.Task<Stream> SecureAsync(
+        TcpClient client, string host, string? tokenFile, TimeSpan timeout)
+    {
+        if (tokenFile == null) return client.GetStream();
+        try {
+            using var cts = new CancellationTokenSource(timeout);
+            var stream = new System.Net.Security.SslStream(client.GetStream());
+            await stream.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions {
+                TargetHost = host
+            }, cts.Token).ConfigureAwait(false);
+            var token = (await File.ReadAllTextAsync(tokenFile, cts.Token).ConfigureAwait(false)).Trim();
+            var hello = BuildEnvelope(ControlService, "$hello", 0, Array.Empty<byte>(), token);
+            await WriteFrameAsync(stream, hello, cts.Token).ConfigureAwait(false);
+            var ack = await ReadFrameAsync(stream, cts.Token).ConfigureAwait(false);
+            if (ack == null || ParseResponse(ack).Variant != "$authenticated")
+                throw new CorndogsTransportException("authentication failed");
+            return stream;
+        } catch {
+            client.Dispose();
+            throw;
+        }
     }
 
     internal static ulong ResponseId(CborValue val)
@@ -236,7 +263,7 @@ public sealed class TcpTransport : ICsilTransport, IDisposable
     readonly TimeSpan _connectTimeout;
     readonly object _lock = new();
     TcpClient? _client;
-    NetworkStream? _stream;
+    Stream? _stream;
     ulong _nextId;
     CancellationTokenSource? _hbCts;
     bool _closed;
@@ -244,12 +271,18 @@ public sealed class TcpTransport : ICsilTransport, IDisposable
     /// <param name="addr">Corndogs server address as "host:port".</param>
     /// <param name="connectTimeout">Dial timeout; defaults to 5 seconds.</param>
     public TcpTransport(string addr, TimeSpan? connectTimeout = null)
+        : this(addr, connectTimeout, null) { }
+
+    readonly string? _tokenFile;
+
+    public TcpTransport(string addr, TimeSpan? connectTimeout, string? tokenFile)
     {
+        _tokenFile = tokenFile;
         (_host, _port) = CsilRpcWire.SplitAddr(addr);
         _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(5);
     }
 
-    NetworkStream Ensure()
+    Stream Ensure()
     {
         if (_closed) throw new CorndogsTransportException("corndogs: transport closed");
         if (_stream is not null) return _stream;
@@ -271,7 +304,7 @@ public sealed class TcpTransport : ICsilTransport, IDisposable
         }
         client.NoDelay = true;
         _client = client;
-        _stream = client.GetStream();
+        _stream = CsilRpcWire.SecureAsync(client, _host, _tokenFile, _connectTimeout).GetAwaiter().GetResult();
         return _stream;
     }
 

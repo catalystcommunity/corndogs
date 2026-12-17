@@ -12,8 +12,9 @@ import (
 // CORNDOGS_CLUSTER_* env. When Enabled is false the server runs the ordinary
 // single-node file/postgres backend and none of this applies.
 type Settings struct {
-	Enabled      bool
-	ResyncOnBoot bool
+	CertFile, KeyFile, CAFile string
+	Enabled                   bool
+	ResyncOnBoot              bool
 
 	// NodeID is this member's stable id; Peers is the full membership (including
 	// this node), the seed list every member shares. PeerAddr maps each id to its
@@ -54,6 +55,9 @@ type Settings struct {
 // LoadSettings reads CORNDOGS_CLUSTER_* env into Settings.
 func LoadSettings() Settings {
 	s := Settings{
+		CertFile:       config.GetEnvOrDefault("CORNDOGS_CLUSTER_TLS_CERT_FILE", ""),
+		KeyFile:        config.GetEnvOrDefault("CORNDOGS_CLUSTER_TLS_KEY_FILE", ""),
+		CAFile:         config.GetEnvOrDefault("CORNDOGS_CLUSTER_TLS_CA_FILE", ""),
 		ResyncOnBoot:   config.GetEnvAsBoolOrDefault("CORNDOGS_CLUSTER_RESYNC_ON_BOOT", "false"),
 		Enabled:        config.GetEnvAsBoolOrDefault("CORNDOGS_CLUSTER_ENABLED", "false"),
 		NodeID:         config.GetEnvOrDefault("CORNDOGS_CLUSTER_NODE_ID", ""),

@@ -15,6 +15,7 @@ const (
 	CodeOperationConflict     uint64 = 6
 	CodeTaskNotFound          uint64 = 7
 	CodeClaimSuperseded       uint64 = 8
+	CodePermissionDenied      uint64 = 9
 	FeatureSubmissionKeys            = "submission-keys-v1"
 	FeatureTaskGuards                = "task-guards-v1"
 	PolicyCompatibility              = "compatibility"
@@ -65,20 +66,20 @@ func (e *TransportStatusError) Error() string {
 const (
 	statusMalformedEnvelope  = 1
 	statusUnknownServiceOrOp = 2
+	statusUnauthenticated    = 3
 	statusInternal           = 6
 	statusUnavailable        = 7
 )
 
-// Is makes errors.Is classify the status. Status 1 (malformed envelope) and
-// status 7 (the server did not apply the request) are not applied, and status
-// 2 (unknown operation) is unsupported. A not-leader redirect is not applied.
+// Status 1, 2, 3 and 7 and leader redirects indicate a refusal before execution.
+// Status 2 also indicates an unsupported operation.
 // Every other status is uncertain: the server gives no proof either way.
 func (e *TransportStatusError) Is(target error) bool {
 	switch target {
 	case ErrUnsupported:
 		return e.Status == statusUnknownServiceOrOp
 	case ErrNotApplied:
-		return e.Status == statusMalformedEnvelope || e.Status == statusUnavailable || e.Status == statusUnknownServiceOrOp || e.isLegacyRedirect()
+		return e.Status == statusUnauthenticated || e.Status == statusMalformedEnvelope || e.Status == statusUnavailable || e.Status == statusUnknownServiceOrOp || e.isLegacyRedirect()
 	case ErrOutcomeUncertain:
 		return !e.Is(ErrNotApplied)
 	}

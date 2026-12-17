@@ -18,14 +18,15 @@ import (
 // restartCluster runs real nodes over localhost TCP on fixed data directories, so
 // a test can stop every node and start it again on its existing storage.
 type restartCluster struct {
-	t        *testing.T
-	dir      string
-	ids      []string
-	addr     map[string]string
-	nodes    map[string]*liveNode
-	stops    map[string]func()
-	maxFrame int
-	resync   string
+	t         *testing.T
+	dir       string
+	ids       []string
+	addr      map[string]string
+	nodes     map[string]*liveNode
+	stops     map[string]func()
+	maxFrame  int
+	resync    string
+	configure func(*Settings)
 }
 
 func newRestartCluster(t *testing.T) *restartCluster {
@@ -54,6 +55,11 @@ func (c *restartCluster) start(id string) {
 		Listen: c.addr[id], RPCAdvertise: "rpc-" + id, Election: mustDefaultElection(),
 	}
 	tr := NewTCPTransport(id, s.Listen, c.addr, s.RPCAdvertise)
+	if c.configure != nil {
+		c.configure(&s)
+		tr.secure, err = peerTLS(s)
+		require.NoError(t, err)
+	}
 	if c.maxFrame > 0 {
 		tr.maxFrame = c.maxFrame
 	}

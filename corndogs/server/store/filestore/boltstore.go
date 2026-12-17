@@ -836,13 +836,17 @@ func (s *BoltStore) CancelTask(ctx context.Context, req *api.CancelTaskRequest) 
 }
 
 func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*store.TimeoutResult, error) {
+	atTime, clockErr := store.SweepTime(req.AtTime)
+	if clockErr != nil {
+		return nil, clockErr
+	}
 	result := store.NewTimeoutResult()
 	err := s.write(func(tx *bolt.Tx) error {
 		// Collect first because task updates also update the deadline index.
 		var expired []Task
 		c := tx.Bucket(bucketDeadlines).Cursor()
 		for deadlineKey, taskKey := c.First(); deadlineKey != nil; deadlineKey, taskKey = c.Next() {
-			if len(deadlineKey) < 8 || decodeTimeAsc(deadlineKey[:8]) >= req.AtTime {
+			if len(deadlineKey) < 8 || decodeTimeAsc(deadlineKey[:8]) >= atTime {
 				break
 			}
 			v := liveTaskValue(tx, taskKey)
@@ -855,7 +859,7 @@ func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOu
 			}
 			// Ignore a stale index entry defensively. Normal writes maintain both
 			// buckets in one transaction.
-			if !bytes.Equal(deadlineKey, encodeDeadlineKey(&t)) || !timedOut(&t, req.AtTime) {
+			if !bytes.Equal(deadlineKey, encodeDeadlineKey(&t)) || !timedOut(&t, atTime) {
 				continue
 			}
 			if req.Queue != "" && req.Queue != t.Queue {

@@ -24,6 +24,11 @@ func rpcRoute[Req any, Resp any](
 		if err != nil {
 			return "", nil, err
 		}
+		// Empty primary keys in a legacy lookup can select an unrelated row.
+		if ctx.Value(sessionKey{}) != nil && missingTaskID(req) {
+			var empty Resp
+			return encodeReply(empty, &api.RPCApplicationError[api.ServiceError]{Value: *api.NewServiceError(api.CodeInvalidArgument, "task UUID is required")})
+		}
 		resp, err := fn(ctx, req)
 		var se *api.ServiceError
 		if errors.As(err, &se) {
@@ -31,6 +36,20 @@ func rpcRoute[Req any, Resp any](
 		}
 		return encodeReply(resp, err)
 	}
+}
+
+func missingTaskID(req any) bool {
+	switch r := req.(type) {
+	case api.GetTaskStateByIDRequest:
+		return r.Uuid == ""
+	case api.UpdateTaskRequest:
+		return r.Uuid == ""
+	case api.CompleteTaskRequest:
+		return r.Uuid == ""
+	case api.CancelTaskRequest:
+		return r.Uuid == ""
+	}
+	return false
 }
 
 // buildRPCRoutes maps each CSIL operation name to its handler. The op names are

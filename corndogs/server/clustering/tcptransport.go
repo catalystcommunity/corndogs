@@ -3,6 +3,7 @@ package clustering
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -22,6 +23,7 @@ import (
 // connection, sends FrameSubscribe, and the node pushes FrameTopology on it
 // immediately and on every leadership change — no long-poll.
 type TCPTransport struct {
+	secure      *tls.Config
 	diagnostics transportErrors
 	self        string
 	peerAddr    map[string]string // peer id -> cluster TCP address
@@ -91,6 +93,9 @@ func (t *TCPTransport) Start() error {
 	if err != nil {
 		return err
 	}
+	if t.secure != nil {
+		ln = tls.NewListener(ln, t.secure)
+	}
 	t.ln = ln
 	go t.acceptLoop()
 	// Populate all per-peer send queues under the lock before starting senders, so a
@@ -147,7 +152,7 @@ func (t *TCPTransport) peerSender(id, addr string, q chan Frame) {
 			return
 		default:
 		}
-		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		conn, err := t.dialPeer(id, addr)
 		if err != nil {
 			t.report(id, "send", "dial", -1, 0, err)
 			if t.sleep(50 * time.Millisecond) {
@@ -256,14 +261,33 @@ func (t *TCPTransport) readConn(conn net.Conn) {
 		t.inMu.Unlock()
 	}()
 	enableKeepAlive(conn)
+	defer conn.Close()
+	var authenticated string
+	if t.secure != nil {
+		tc := conn.(*tls.Conn)
+		tc.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := tc.Handshake(); err != nil {
+			t.report("unknown", "receive", "peer_tls", -1, 0, err)
+			return
+		}
+		cert := tc.ConnectionState().PeerCertificates[0]
+		if len(cert.DNSNames) != 1 {
+			return
+		}
+		authenticated = cert.DNSNames[0]
+		if _, ok := t.peerAddr[authenticated]; !ok || authenticated == t.self || checkIdentity(cert, authenticated) != nil {
+			t.report("unknown", "receive", "peer_tls", -1, 0, errors.New("invalid member certificate"))
+			return
+		}
+	}
 	carrier, err := csilrpc.NewStreamCarrierWithMaxFrame(conn, t.maxFrame)
 	if err != nil {
 		t.report("unknown", "receive", "carrier", -1, 0, err)
 		conn.Close()
 		return
 	}
-	defer conn.Close()
 	peer := "unknown"
+	receivedHello := false
 	reader := bufio.NewReader(conn)
 	defer t.removeSub(conn)
 	for {
@@ -285,6 +309,9 @@ func (t *TCPTransport) readConn(conn net.Conn) {
 				return
 			}
 			kind = int(header[4])
+			if t.secure != nil && !receivedHello && FrameKind(kind) != FrameHello {
+				return
+			}
 			if FrameKind(kind) == FrameSnapshot {
 				if err = t.receiveLegacySnapshot(reader, peer, int(size)); err != nil {
 					t.report(peer, "receive", "legacy_snapshot", kind, int(size), err)
@@ -308,10 +335,18 @@ func (t *TCPTransport) readConn(conn net.Conn) {
 		}
 		switch f.Kind {
 		case FrameHello:
+			if t.secure != nil {
+				if f.From != authenticated || f.To != t.self || receivedHello {
+					t.report(authenticated, "receive", "peer_tls", int(f.Kind), len(b), errors.New("member identity mismatch"))
+					return
+				}
+				conn.SetDeadline(time.Time{})
+			}
 			if _, ok := t.peerAddr[f.From]; !ok {
 				t.report(peer, "receive", "hello", int(f.Kind), len(b), errors.New("unknown peer"))
 				return
 			}
+			receivedHello = true
 			peer = f.From
 			t.rpcAddrMu.Lock()
 			t.rpcAddrs[f.From] = f.Addr

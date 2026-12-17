@@ -1,3 +1,4 @@
+{{- $auth := .Values.auth | default dict -}}
 {{ if .Values.timeoutCron.enabled}}
 apiVersion: batch/v1
 kind: CronJob
@@ -38,14 +39,32 @@ spec:
             - {{ .Values.tls.serverName | quote }}
             {{- end }}
             {{- end }}
-            {{- if and .Values.tls.enabled .Values.tls.caKey }}
+            {{- if $auth.secretName }}
+            - --token-file
+            - /etc/corndogs/credential/token
+            {{- end }}
+            {{- if or $auth.secretName (and .Values.tls.enabled .Values.tls.caKey) }}
             volumeMounts:
+            {{- if $auth.secretName }}
+            - name: credential
+              mountPath: /etc/corndogs/credential
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.tls.enabled .Values.tls.caKey }}
             - name: tls-ca
               mountPath: /etc/corndogs/tls-ca
               readOnly: true
             {{- end }}
-          {{- if and .Values.tls.enabled .Values.tls.caKey }}
+          {{- if or $auth.secretName (and .Values.tls.enabled .Values.tls.caKey) }}
           volumes:
+          {{- if $auth.secretName }}
+          - name: credential
+            secret:
+              secretName: {{ $auth.timeoutSecretName | quote }}
+          {{- end }}
+          {{- end }}
+          {{- if and .Values.tls.enabled .Values.tls.caKey }}
           - name: tls-ca
             secret:
               secretName: {{ .Values.tls.secretName }}

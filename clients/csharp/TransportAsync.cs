@@ -12,6 +12,7 @@
 #nullable enable
 
 using System;
+using System.IO;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Threading;
@@ -33,11 +34,13 @@ public sealed class AsyncTcpTransport : ICsilAsyncTransport, IAsyncDisposable
     readonly SemaphoreSlim _writeLock = new(1, 1); // serializes frame writes on the shared connection
     readonly ConcurrentDictionary<ulong, System.Threading.Tasks.TaskCompletionSource<byte[]>> _pending = new();
     TcpClient? _client;
-    NetworkStream? _stream;
+    Stream? _stream;
     long _nextId;
     System.Threading.Tasks.Task? _readLoopTask;
     CancellationTokenSource? _hbCts;
     bool _closed;
+
+    string? _tokenFile;
 
     AsyncTcpTransport(string host, int port, TimeSpan connectTimeout)
     {
@@ -49,14 +52,18 @@ public sealed class AsyncTcpTransport : ICsilAsyncTransport, IAsyncDisposable
     /// <summary>Dials <paramref name="addr"/> (host:port) and starts the background
     /// read loop.</summary>
     public static async System.Threading.Tasks.Task<AsyncTcpTransport> ConnectAsync(string addr, TimeSpan? connectTimeout = null)
+        => await ConnectAsync(addr, connectTimeout, null).ConfigureAwait(false);
+
+    public static async System.Threading.Tasks.Task<AsyncTcpTransport> ConnectAsync(string addr, TimeSpan? connectTimeout, string? tokenFile)
     {
         var (host, port) = CsilRpcWire.SplitAddr(addr);
         var t = new AsyncTcpTransport(host, port, connectTimeout ?? TimeSpan.FromSeconds(5));
+        t._tokenFile = tokenFile;
         await t.EnsureAsync().ConfigureAwait(false);
         return t;
     }
 
-    async System.Threading.Tasks.Task<NetworkStream> EnsureAsync()
+    async System.Threading.Tasks.Task<Stream> EnsureAsync()
     {
         await _connectLock.WaitAsync().ConfigureAwait(false);
         try
@@ -81,7 +88,7 @@ public sealed class AsyncTcpTransport : ICsilAsyncTransport, IAsyncDisposable
             }
             client.NoDelay = true;
             _client = client;
-            var stream = client.GetStream();
+            var stream = await CsilRpcWire.SecureAsync(client, _host, _tokenFile, _connectTimeout).ConfigureAwait(false);
             _stream = stream;
             _readLoopTask = System.Threading.Tasks.Task.Run(() => ReadLoopAsync(stream));
             return stream;
@@ -92,7 +99,7 @@ public sealed class AsyncTcpTransport : ICsilAsyncTransport, IAsyncDisposable
         }
     }
 
-    async System.Threading.Tasks.Task ReadLoopAsync(NetworkStream stream)
+    async System.Threading.Tasks.Task ReadLoopAsync(Stream stream)
     {
         try
         {
@@ -124,7 +131,7 @@ public sealed class AsyncTcpTransport : ICsilAsyncTransport, IAsyncDisposable
         }
     }
 
-    void Teardown(NetworkStream stream, Exception cause)
+    void Teardown(Stream stream, Exception cause)
     {
         if (!ReferenceEquals(_stream, stream)) return; // already superseded/torn down
         _stream = null;

@@ -3,11 +3,13 @@ package server
 import (
 	"crypto/tls"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
@@ -39,6 +41,9 @@ func SetupAndRun() {
 	if err := config.ValidateResilience(); err != nil {
 		zlog.Fatal().Err(err).Msg("invalid resilience policy")
 	}
+	if err := store.ConfigureSweep(); err != nil {
+		zlog.Fatal().Err(err).Msg("invalid sweep configuration")
+	}
 	if err := selectStore(); err != nil {
 		zlog.Fatal().Err(err).Msg("store selection failed")
 	}
@@ -49,7 +54,11 @@ func SetupAndRun() {
 
 func selectStore() error {
 	// Cluster settings take precedence because a cluster always wraps a local file store.
-	if cs := clustering.LoadSettings(); cs.Enabled {
+	cs := clustering.LoadSettings()
+	if !cs.Enabled && (cs.CertFile != "" || cs.KeyFile != "" || cs.CAFile != "") {
+		return fmt.Errorf("peer TLS requires CORNDOGS_CLUSTER_ENABLED=true")
+	}
+	if cs.Enabled {
 		wrapped, err := clustering.Setup(cs, filestore.LoadConfig())
 		if err != nil {
 			return fmt.Errorf("cluster setup: %w", err)
@@ -75,7 +84,41 @@ func selectStore() error {
 	return nil
 }
 
+func startAuthentication(hasTLS bool) (*authenticator, func(), error) {
+	var auth *authenticator
+	if path := os.Getenv("CORNDOGS_AUTH_TOKEN_FILE"); path != "" {
+		if !hasTLS && os.Getenv("CORNDOGS_ALLOW_INSECURE_AUTH") != "true" {
+			return nil, nil, fmt.Errorf("token authentication requires RPC TLS")
+		}
+		interval, err := time.ParseDuration(config.GetEnvOrDefault("CORNDOGS_AUTH_RELOAD_INTERVAL", "10s"))
+		if err != nil || interval <= 0 {
+			return nil, nil, fmt.Errorf("invalid CORNDOGS_AUTH_RELOAD_INTERVAL")
+		}
+		var reg prometheus.Registerer
+		if config.PrometheusEnabled {
+			reg = prometheus.DefaultRegisterer
+		}
+		auth = newAuthenticator(path, reg)
+		if err := auth.reload(true); err != nil {
+			return nil, nil, fmt.Errorf("load token file: %w", err)
+		}
+		stop := auth.watch(interval)
+		return auth, stop, nil
+	}
+
+	return nil, func() {}, nil
+}
+
 func run() error {
+	tlsCfg, err := rpcTLSConfig()
+	if err != nil {
+		return err
+	}
+	auth, stopAuth, err := startAuthentication(tlsCfg != nil)
+	if err != nil {
+		return err
+	}
+	defer stopAuth()
 	deferredFunc, err := store.AppStore.Initialize()
 	if err != nil {
 		zlog.Error().Err(err).Msg("store initialize failed")
@@ -118,10 +161,6 @@ func run() error {
 		zlog.Info().Msg("clustering active (TCP StreamCarrier peer transport)")
 	}
 
-	tlsCfg, err := rpcTLSConfig()
-	if err != nil {
-		return err
-	}
 	ln, err := net.Listen("tcp", listenOn)
 	if err != nil {
 		return err
@@ -131,5 +170,5 @@ func run() error {
 	}
 	zlog.Info().Str("rpc_tcp", listenOn).Str("ops_http", opsListenOn).Bool("tls", tlsCfg != nil).
 		Msg("corndogs listening (CSIL-RPC over TCP)")
-	return serveCSILRPCTCP(ln, srv)
+	return serveRPC(ln, srv, auth)
 }

@@ -56,7 +56,8 @@ class TcpTransport
     new(addr)
   end
 
-  def initialize(addr, connect_timeout: 5)
+  def initialize(addr, connect_timeout: 5, token_file: nil, ca_file: nil)
+    @token_file, @ca_file = token_file, ca_file
     @host, @port = self.class.split_addr(addr)
     @connect_timeout = connect_timeout
     @mutex = Mutex.new
@@ -175,6 +176,31 @@ class TcpTransport
 
     sock = Socket.tcp(@host, @port, connect_timeout: @connect_timeout)
     sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    if @token_file || @ca_file
+      require "openssl"
+      require "timeout"
+      begin
+        context = OpenSSL::SSL::SSLContext.new
+        context.set_params(@ca_file ? {ca_file: @ca_file} : {})
+        sock = OpenSSL::SSL::SSLSocket.new(sock, context)
+        sock.sync_close = true
+        sock.hostname = @host
+        Timeout.timeout(@connect_timeout) do
+          sock.connect
+          sock.post_connection_check(@host)
+          if @token_file
+            token = File.read(@token_file, encoding: "UTF-8").strip
+            write_frame(sock, CsilCbor.encode({"v" => 1, "id" => 0, "op" => "$hello",
+              "service" => "CorndogsService", "auth" => token,
+              "payload" => CsilCbor::Tag.new(TAG_ENCODED_CBOR, "".b)}))
+            raise TransportError, "authentication failed" unless parse_response(read_frame(sock)).first == "$authenticated"
+          end
+        end
+      rescue StandardError
+        sock.close
+        raise
+      end
+    end
     @socket = sock
   end
 

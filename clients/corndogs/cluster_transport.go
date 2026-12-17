@@ -28,6 +28,7 @@ type ClusterTransport struct {
 	// TLSConfig, when set, is used for every node connection. Each node's
 	// certificate must be valid for the address that node advertises.
 	TLSConfig *tls.Config
+	Token     func() (string, error)
 
 	mu         sync.Mutex
 	transports map[string]*StreamTransport // addr -> persistent connection
@@ -50,6 +51,19 @@ func NewClusterTLS(cfg *tls.Config, seeds ...string) *CorndogsClient {
 	return NewCorndogsClient(&ClusterTransport{Seeds: seeds, TLSConfig: cfg, transports: map[string]*StreamTransport{}})
 }
 
+// A leader redirect cannot expand the destinations that receive a credential.
+func (t *ClusterTransport) allowedTarget(addr string) bool {
+	if t.Token == nil {
+		return true
+	}
+	for _, seed := range t.Seeds {
+		if dialAddr(seed) == dialAddr(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // transportFor returns (creating if needed) the persistent transport for addr.
 func (t *ClusterTransport) transportFor(addr string) *StreamTransport {
 	addr = dialAddr(addr)
@@ -60,7 +74,7 @@ func (t *ClusterTransport) transportFor(addr string) *StreamTransport {
 	}
 	tr := t.transports[addr]
 	if tr == nil {
-		tr = &StreamTransport{Addr: addr, TLSConfig: t.TLSConfig}
+		tr = &StreamTransport{Addr: addr, TLSConfig: t.TLSConfig, Token: t.Token}
 		t.transports[addr] = tr
 	}
 	return tr
@@ -128,6 +142,9 @@ func (t *ClusterTransport) CallReply(ctx context.Context, service, op string, re
 		}
 		lastErr = err
 		if redir, ok := redirectLeader(err); ok {
+			if !t.allowedTarget(redir) {
+				redir = ""
+			}
 			if redir != "" {
 				t.setLeader(redir)
 			} else {

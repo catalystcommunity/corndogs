@@ -1,3 +1,4 @@
+{{- $peerTLS := .Values.peerTLS | default dict -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -20,3 +21,19 @@ spec:
     {{- end }}
   selector:
     {{- include "corndogs.selectorLabels" . | nindent 4 }}
+
+{{- if $peerTLS.secretName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "corndogs.fullname" . }}-peer
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5090
+      protocol: TCP
+      name: replication
+  selector:
+    {{- include "corndogs.selectorLabels" . | nindent 4 }}
+{{- end }}
