@@ -1,3 +1,18 @@
+## Unreleased
+
+### Timeout metrics
+
+* `corndogs_timed_out_tasks_total` now counts tasks that change state during
+  cleanup. This includes expired leases and completed backoff periods.
+  Previous versions counted successful calls to `CleanUpTimedOut`.
+* Use `corndogs_cleanup_timed_out_calls_total` to monitor successful calls.
+  This count includes calls that release no tasks.
+* Set `PROMETHEUS_TIMEOUT_BY_QUEUE=true` to add the `queue` label to the
+  task counter. Set `PROMETHEUS_TIMEOUT_BY_STATE=true` to add the
+  `current_state` label. This label gives the state before cleanup.
+  Both settings default to false. The Helm settings are
+  `appconfig.prometheusTimeoutByQueue` and `appconfig.prometheusTimeoutByState`.
+
 ## [1.3.14](https://github.com/TnLCommunity/corndogs/compare/v1.3.13...v1.3.14) (2023-06-09)
 
 

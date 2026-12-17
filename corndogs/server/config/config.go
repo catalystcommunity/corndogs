@@ -26,6 +26,8 @@ func defaultLogLevel() string {
 
 var PrometheusEnabled = GetEnvAsBoolOrDefault("PROMETHEUS_ENABLED", "false")
 var PrometheusNamespace = GetEnvOrDefault("PROMETHEUS_NAMESPACE", "corndogs")
+var PrometheusTimeoutByQueue = GetEnvAsBoolOrDefault("PROMETHEUS_TIMEOUT_BY_QUEUE", "false")
+var PrometheusTimeoutByState = GetEnvAsBoolOrDefault("PROMETHEUS_TIMEOUT_BY_STATE", "false")
 var PrometheusQueueSizeEnabled = GetEnvAsBoolOrDefault("PROMETHEUS_QUEUE_SIZE_ENABLED", "true")
 var PrometheusQueueSizeInterval = GetEnvAsDurationOrDefault("PROMETHEUS_QUEUE_SIZE_INTERVAL", "15s")
 var PrometheusMetricQueryTimeout = GetEnvAsDurationOrDefault("PROMETHEUS_METRIC_QUERY_TIMEOUT", "5s")

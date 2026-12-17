@@ -96,8 +96,8 @@ func (c *ClusteredStore) CancelTask(ctx context.Context, req *api.CancelTaskRequ
 	return out, err
 }
 
-func (c *ClusteredStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*api.CleanUpTimedOutResponse, error) {
-	var out *api.CleanUpTimedOutResponse
+func (c *ClusteredStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*store.TimeoutResult, error) {
+	var out *store.TimeoutResult
 	err := c.propose(func() (e error) { out, e = c.local.CleanUpTimedOut(ctx, req); return })
 	return out, err
 }

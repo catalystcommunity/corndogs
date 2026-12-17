@@ -49,6 +49,10 @@ spec:
           env:
             - name: LOGLEVEL
               value: {{ .Values.appconfig.loglevel }}
+            - name: PROMETHEUS_TIMEOUT_BY_QUEUE
+              value: {{ .Values.appconfig.prometheusTimeoutByQueue | quote }}
+            - name: PROMETHEUS_TIMEOUT_BY_STATE
+              value: {{ .Values.appconfig.prometheusTimeoutByState | quote }}
             - name: PROMETHEUS_ENABLED
               value: {{ .Values.appconfig.prometheusEnabled | quote }}
             - name: CORNDOGS_MAX_PAYLOAD_BYTES
