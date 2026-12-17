@@ -442,38 +442,38 @@ func (s PostgresStore) CancelTask(ctx context.Context, req *api.CancelTaskReques
 	return &api.CancelTaskResponse{Task: taskProto}, err
 }
 
-func (s PostgresStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*api.CleanUpTimedOutResponse, error) {
-	var count int64 = 0
-	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		model := models.Task{}
-		result := tx.Model(model).Where(`
-			timeout > 0 AND
-			(update_time + (timeout * ?)) < ? AND
-			((? = '') OR (? <> '' AND queue = ?))
-		`, time.Second.Nanoseconds(), req.AtTime, req.Queue, req.Queue, req.Queue).Updates(
-			map[string]interface{}{
-				"current_state":     gorm.Expr("auto_target_state"),
-				"auto_target_state": gorm.Expr("current_state"),
-				"timeout":           0,
-				// The new revision invalidates the released claim.
-				"revision": gorm.Expr("revision + 1"),
-			})
-		if result.Error != nil {
-			if errors.Is(result.Error, gorm.ErrRecordNotFound) {
-				return nil
-			} else {
-				log.Err(result.Error)
-				return result.Error
-			}
-		}
-		count = result.RowsAffected
-		return nil
-	})
-	if err != nil {
-		log.Err(err)
-		panic(err)
+func (s PostgresStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*store.TimeoutResult, error) {
+	const update = `UPDATE tasks
+		SET current_state = auto_target_state, auto_target_state = current_state,
+		    timeout = 0, revision = revision + 1, update_time = ?
+		WHERE timeout > 0 AND update_time + timeout * ? < ? AND (? = '' OR queue = ?)`
+	args := []any{time.Now().UnixNano(), time.Second.Nanoseconds(), req.AtTime, req.Queue, req.Queue}
+	db := DB.WithContext(ctx)
+	result := store.NewTimeoutResult()
+	if result.Counts == nil {
+		tx := db.Exec(update, args...)
+		result.TimedOut = tx.RowsAffected
+		return result, tx.Error
 	}
-	return &api.CleanUpTimedOutResponse{TimedOut: count}, err
+
+	// After the swap, auto_target_state holds the state the task left.
+	// Group in PostgreSQL so a large sweep only returns one row per series.
+	const grouped = `WITH released AS (` + update + `
+		RETURNING CASE WHEN ? THEN queue ELSE '' END AS q,
+		          CASE WHEN ? THEN auto_target_state ELSE '' END AS state
+	) SELECT q, state, count(*) AS n FROM released GROUP BY q, state`
+	var rows []struct {
+		Q, State string
+		N        int64
+	}
+	args = append(args, config.PrometheusTimeoutByQueue, config.PrometheusTimeoutByState)
+	if err := db.Raw(grouped, args...).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result.Add(row.Q, row.State, row.N)
+	}
+	return result, nil
 }
 
 func (s PostgresStore) GetQueues(ctx context.Context, req *api.GetQueuesRequest) (*api.GetQueuesResponse, error) {

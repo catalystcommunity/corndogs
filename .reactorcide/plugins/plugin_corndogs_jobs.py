@@ -440,7 +440,7 @@ def _test_server(root: Path) -> None:
             raise RuntimeError("the server did not listen on 127.0.0.1:5080 in 60 seconds")
 
         _section("Run the Go tests")
-        _run(["go", "test", "-count=1", "./..."], cwd=server_dir, env=env)
+        _run(["go", "test", "-count=1", "./..."], cwd=server_dir, env={**env, "CORNDOGS_TEST_POSTGRES": "1"})
 
         _section("Run the resilience tests against a server in required mode")
         with strict_log.open("w") as log_file:

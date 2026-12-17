@@ -18,7 +18,8 @@ import (
 var TasksTotal prometheus.Counter
 var CompletedTasksTotal prometheus.Counter
 var CanceledTasksTotal prometheus.Counter
-var TimedOutTasksTotal prometheus.Counter
+var TimedOutTasksTotal *prometheus.CounterVec
+var CleanupTimedOutCallsTotal prometheus.Counter
 var TasksInQueue *prometheus.GaugeVec
 
 // StartMetricsEndpoint registers /metrics on the default mux and serves it (with
@@ -49,11 +50,26 @@ func InitializeMetrics() {
 		Name:      "canceled_tasks_total",
 		Help:      "The total tasks that have been canceled",
 	})
-	TimedOutTasksTotal = promauto.NewCounter(prometheus.CounterOpts{
+	CleanupTimedOutCallsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: config.PrometheusNamespace,
+		Name:      "cleanup_timed_out_calls_total",
+		Help:      "The total number of successful CleanUpTimedOut calls",
+	})
+	var labels []string
+	if config.PrometheusTimeoutByQueue {
+		labels = append(labels, "queue")
+	}
+	if config.PrometheusTimeoutByState {
+		labels = append(labels, "current_state")
+	}
+	TimedOutTasksTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: config.PrometheusNamespace,
 		Name:      "timed_out_tasks_total",
 		Help:      "The total tasks that have been timed out",
-	})
+	}, labels)
+	if len(labels) == 0 {
+		TimedOutTasksTotal.WithLabelValues()
+	}
 
 	TasksInQueue = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: config.PrometheusNamespace,
@@ -61,6 +77,25 @@ func InitializeMetrics() {
 		Help:      "The total tasks that are currently in the queue",
 	}, []string{"queue", "current_state"})
 	initResilienceMetrics()
+}
+
+// RecordTimeouts counts a successful sweep, including an empty sweep.
+func RecordTimeouts(result *store.TimeoutResult) {
+	CleanupTimedOutCallsTotal.Inc()
+	if result.Counts == nil {
+		TimedOutTasksTotal.WithLabelValues().Add(float64(result.TimedOut))
+		return
+	}
+	for group, count := range result.Counts {
+		labels := prometheus.Labels{}
+		if config.PrometheusTimeoutByQueue {
+			labels["queue"] = group.Queue
+		}
+		if config.PrometheusTimeoutByState {
+			labels["current_state"] = group.State
+		}
+		TimedOutTasksTotal.With(labels).Add(float64(count))
+	}
 }
 
 // StartQueueSizeMetric starts a goroutine that will periodically query the

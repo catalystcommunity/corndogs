@@ -13,6 +13,7 @@ import (
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/store"
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
 )
@@ -834,8 +835,8 @@ func (s *BoltStore) CancelTask(ctx context.Context, req *api.CancelTaskRequest) 
 	return &api.CancelTaskResponse{Task: out}, nil
 }
 
-func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*api.CleanUpTimedOutResponse, error) {
-	var count int64
+func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*store.TimeoutResult, error) {
+	result := store.NewTimeoutResult()
 	err := s.write(func(tx *bolt.Tx) error {
 		// Collect first because task updates also update the deadline index.
 		var expired []Task
@@ -876,14 +877,14 @@ func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOu
 				return err
 			}
 			s.audit.Record(AuditEvent{Op: "timeout", UUID: t.UUID, Queue: t.Queue, ToState: t.CurrentState})
-			count++
+			result.Add(t.Queue, t.AutoTargetState, 1)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &api.CleanUpTimedOutResponse{TimedOut: count}, nil
+	return result, nil
 }
 
 // --- metrics: read from the counts bucket (counts.go), which putTask and

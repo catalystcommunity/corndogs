@@ -59,13 +59,13 @@ func (s *V1Alpha1Server) CancelTask(ctx context.Context, req api.CancelTaskReque
 
 func (s *V1Alpha1Server) CleanUpTimedOut(ctx context.Context, req api.CleanUpTimedOutRequest) (api.CleanUpTimedOutResponse, error) {
 	resp, err := store.AppStore.CleanUpTimedOut(ctx, &req)
-	if config.PrometheusEnabled && err == nil {
-		metrics.TimedOutTasksTotal.Inc()
-	}
 	if resp == nil {
 		return api.CleanUpTimedOutResponse{}, err
 	}
-	return *resp, err
+	if config.PrometheusEnabled && err == nil {
+		metrics.RecordTimeouts(resp)
+	}
+	return resp.CleanUpTimedOutResponse, err
 }
 
 // applyUpdateDefaults fills empty update fields. Legacy and guarded updates

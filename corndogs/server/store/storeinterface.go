@@ -18,7 +18,7 @@ type Store interface {
 	UpdateTask(ctx context.Context, req *api.UpdateTaskRequest) (*api.UpdateTaskResponse, error)
 	CompleteTask(ctx context.Context, req *api.CompleteTaskRequest) (*api.CompleteTaskResponse, error)
 	CancelTask(ctx context.Context, req *api.CancelTaskRequest) (*api.CancelTaskResponse, error)
-	CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*api.CleanUpTimedOutResponse, error)
+	CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*TimeoutResult, error)
 	// Metrics
 	GetQueues(ctx context.Context, req *api.GetQueuesRequest) (*api.GetQueuesResponse, error)
 	GetQueueTaskCounts(ctx context.Context, req *api.GetQueueTaskCountsRequest) (*api.GetQueueTaskCountsResponse, error)
