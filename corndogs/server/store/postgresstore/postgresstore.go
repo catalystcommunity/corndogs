@@ -443,11 +443,15 @@ func (s PostgresStore) CancelTask(ctx context.Context, req *api.CancelTaskReques
 }
 
 func (s PostgresStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOutRequest) (*store.TimeoutResult, error) {
+	atTime, clockErr := store.SweepTime(req.AtTime)
+	if clockErr != nil {
+		return nil, clockErr
+	}
 	const update = `UPDATE tasks
 		SET current_state = auto_target_state, auto_target_state = current_state,
 		    timeout = 0, revision = revision + 1, update_time = ?
 		WHERE timeout > 0 AND update_time + timeout * ? < ? AND (? = '' OR queue = ?)`
-	args := []any{time.Now().UnixNano(), time.Second.Nanoseconds(), req.AtTime, req.Queue, req.Queue}
+	args := []any{time.Now().UnixNano(), time.Second.Nanoseconds(), atTime, req.Queue, req.Queue}
 	db := DB.WithContext(ctx)
 	result := store.NewTimeoutResult()
 	if result.Counts == nil {

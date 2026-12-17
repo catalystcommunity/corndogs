@@ -77,11 +77,12 @@ class TcpTransport implements AsyncCsilTransport {
   /// A lazily-connecting transport for `host:port`. The first call to [call]
   /// (or [ping]) dials the connection. Use [TcpTransport.connect] instead if
   /// you want to await the connection up front.
-  TcpTransport(String addr, {Duration connectTimeout = _defaultConnectTimeout})
+  TcpTransport(String addr, {this.tokenFile, this.caFile, Duration connectTimeout = _defaultConnectTimeout})
       : _host = _splitAddr(addr).$1,
         _port = _splitAddr(addr).$2,
         _connectTimeout = connectTimeout;
 
+  final String? tokenFile, caFile;
   final String _host;
   final int _port;
   final Duration _connectTimeout;
@@ -100,9 +101,10 @@ class TcpTransport implements AsyncCsilTransport {
   /// An already-connected [TcpTransport] for `addr` (`host:port`).
   static Future<TcpTransport> connect(
     String addr, {
+    String? tokenFile, String? caFile,
     Duration connectTimeout = _defaultConnectTimeout,
   }) async {
-    final t = TcpTransport(addr, connectTimeout: connectTimeout);
+    final t = TcpTransport(addr, connectTimeout: connectTimeout, tokenFile: tokenFile, caFile: caFile);
     await t._ensureConnected();
     return t;
   }
@@ -111,15 +113,18 @@ class TcpTransport implements AsyncCsilTransport {
     if (_closed) {
       throw const CorndogsTransportException('transport closed');
     }
-    if (_socket != null) return Future.value();
     final inFlight = _connecting;
     if (inFlight != null) return inFlight;
+    if (_socket != null) return Future.value();
 
     final completer = Completer<void>();
     _connecting = completer.future;
     () async {
       try {
-        final socket = await Socket.connect(_host, _port, timeout: _connectTimeout);
+        final context = caFile == null ? null : (SecurityContext()..setTrustedCertificates(caFile!));
+        final socket = tokenFile != null || context != null
+            ? await SecureSocket.connect(_host, _port, context: context, timeout: _connectTimeout)
+            : await Socket.connect(_host, _port, timeout: _connectTimeout);
         socket.setOption(SocketOption.tcpNoDelay, true);
         _recvBuf.clear();
         _socket = socket;
@@ -129,8 +134,21 @@ class TcpTransport implements AsyncCsilTransport {
           onError: (Object e) => _teardown(CorndogsTransportException('socket error: $e')),
           cancelOnError: true,
         );
+        if (tokenFile != null) {
+          final token = (await File(tokenFile!).readAsString()).trim();
+          final hello = _buildRequestEnvelope('CorndogsService', r'$hello', 0, [], token);
+          final ack = Completer<Object?>();
+          _pending[0] = ack;
+          socket.add(_withLengthPrefix(hello));
+          final reply = _extractReply(await ack.future.timeout(_connectTimeout));
+          if (reply.$1 != r'$authenticated') {
+            throw const CorndogsTransportException('authentication failed');
+          }
+        }
         completer.complete();
       } catch (e) {
+        _pending.remove(0);
+        _teardown(const CorndogsTransportException('connection failed'));
         completer.completeError(CorndogsTransportException('connect failed: $e'));
       } finally {
         _connecting = null;
@@ -339,9 +357,13 @@ Future<TcpTransport> connect(String addr) => TcpTransport.connect(addr);
 // make up that wrapper, and the fixed 5-key envelope map header, are written
 // directly, mirroring CsilCbor's own canonical head-byte encoding.
 
-Uint8List _buildRequestEnvelope(String service, String op, int id, List<int> payload) {
+Uint8List _buildRequestEnvelope(String service, String op, int id, List<int> payload, [String? token]) {
   final out = BytesBuilder();
-  _writeHead(out, 5, 5); // map, 5 key/value pairs
+  _writeHead(out, 5, token == null ? 5 : 6);
+  if (token != null) {
+    out.add(CsilCbor.encodeValue('auth'));
+    out.add(CsilCbor.encodeValue(token));
+  }
   out.add(CsilCbor.encodeValue('v'));
   out.add(CsilCbor.encodeValue(1));
   out.add(CsilCbor.encodeValue('service'));

@@ -35,6 +35,12 @@
 #endif
 import Dispatch
 import Foundation
+#if canImport(PeerTLS)
+import PeerTLS
+#else
+// The default package has no OpenSSL dependency. Fail before sending data.
+private func cd_tls_free(_ tls: UnsafeMutableRawPointer?) {}
+#endif
 
 private let tagEncodedCbor: UInt64 = 24  // RFC 8949 §3.4.5.1 — embedded encoded CBOR data item
 private let maxFrame = 1025 << 20  // payload maximum plus envelope allowance
@@ -67,6 +73,9 @@ private func splitAddr(_ addr: String) throws -> (host: String, port: UInt16) {
 /// (one in flight); the connection re-dials on failure. Safe for concurrent use.
 /// Implements the generated `CsilTransport` seam (`call`).
 public final class TcpTransport: CsilTransport {
+    private let tokenFile: String?
+    private let caFile: String?
+    private var tls: UnsafeMutableRawPointer?
     private let addr: String
     private let connectTimeout: TimeInterval
 
@@ -81,7 +90,9 @@ public final class TcpTransport: CsilTransport {
     /// - Parameters:
     ///   - addr: corndogs server address as "host:port".
     ///   - connectTimeout: dial timeout; defaults to 5 seconds.
-    public init(_ addr: String, connectTimeout: TimeInterval = 5.0) {
+    public init(_ addr: String, connectTimeout: TimeInterval = 5.0, tokenFile: String? = nil, caFile: String? = nil) {
+        self.tokenFile = tokenFile
+        self.caFile = caFile
         self.addr = addr
         self.connectTimeout = connectTimeout
     }
@@ -98,11 +109,26 @@ public final class TcpTransport: CsilTransport {
         if closed { throw TransportError("corndogs: transport closed") }
         if let fd { return fd }
         let newFd = try dial()
+        if tokenFile != nil || caFile != nil {
+            #if canImport(PeerTLS)
+            let host = try splitAddr(addr).host
+            tls = cd_tls_open(newFd, host, caFile, tokenFile)
+            if tls == nil {
+                _ = closeSocket(newFd)
+                throw TransportError("TLS or authentication failed")
+            }
+            #else
+            _ = closeSocket(newFd)
+            throw TransportError("Build with CORNDOGS_BUILD_TLS=1 for TLS")
+            #endif
+        }
         fd = newFd
         return newFd
     }
 
     private func resetLocked() {
+        cd_tls_free(tls)
+        tls = nil
         if let fd { _ = closeSocket(fd) }
         fd = nil
     }
@@ -225,7 +251,7 @@ public final class TcpTransport: CsilTransport {
         // After the write starts, the request may have reached the server. It
         // is not sent again: a legacy mutation could run twice.
         do {
-            try writeFrame(sockFd, envelope)
+            try writeFrame(tls, sockFd, envelope)
         } catch {
             resetLocked()
             throw TransportError("corndogs: outcome uncertain: \(error)")
@@ -233,7 +259,7 @@ public final class TcpTransport: CsilTransport {
 
         let frame: [UInt8]
         do {
-            guard let received = try readFrame(sockFd) else {
+            guard let received = try readFrame(tls, sockFd) else {
                 throw TransportError("corndogs: connection closed")
             }
             frame = received
@@ -317,7 +343,7 @@ public final class TcpTransport: CsilTransport {
 
 // --- envelope + framing helpers -------------------------------------------------
 
-private func writeFrame(_ fd: Int32, _ payload: [UInt8]) throws {
+private func writeFrame(_ tls: UnsafeMutableRawPointer?, _ fd: Int32, _ payload: [UInt8]) throws {
     if payload.count > maxFrame {
         throw TransportError("corndogs: frame too large (\(payload.count) > \(maxFrame))")
     }
@@ -328,15 +354,19 @@ private func writeFrame(_ fd: Int32, _ payload: [UInt8]) throws {
     framed[2] = UInt8((len >> 8) & 0xff)
     framed[3] = UInt8(len & 0xff)
     framed.replaceSubrange(4..<framed.count, with: payload)
-    try writeAll(fd, framed)
+    try writeAll(tls, fd, framed)
 }
 
-private func writeAll(_ fd: Int32, _ bytes: [UInt8]) throws {
+private func writeAll(_ tls: UnsafeMutableRawPointer?, _ fd: Int32, _ bytes: [UInt8]) throws {
     var offset = 0
     try bytes.withUnsafeBufferPointer { buf in
         guard let base = buf.baseAddress else { return }
         while offset < bytes.count {
+            #if canImport(PeerTLS)
+            let n = tls.map { Int(cd_tls_write($0, base + offset, Int32(bytes.count - offset))) } ?? send(fd, base + offset, bytes.count - offset, 0)
+            #else
             let n = send(fd, base + offset, bytes.count - offset, 0)
+            #endif
             if n < 0 {
                 if errno == EINTR { continue }
                 throw TransportError("corndogs: write failed: \(String(cString: strerror(errno)))")
@@ -351,14 +381,18 @@ private func writeAll(_ fd: Int32, _ bytes: [UInt8]) throws {
 
 /// Reads exactly `count` bytes, or nil if the peer closed the connection before any
 /// bytes arrived (a clean close at a frame boundary).
-private func readExact(_ fd: Int32, _ count: Int) throws -> [UInt8]? {
+private func readExact(_ tls: UnsafeMutableRawPointer?, _ fd: Int32, _ count: Int) throws -> [UInt8]? {
     if count == 0 { return [] }
     var buf = [UInt8](repeating: 0, count: count)
     var offset = 0
     try buf.withUnsafeMutableBufferPointer { mbuf in
         guard let base = mbuf.baseAddress else { return }
         while offset < count {
+            #if canImport(PeerTLS)
+            let n = tls.map { Int(cd_tls_read($0, base + offset, Int32(count - offset))) } ?? recv(fd, base + offset, count - offset, 0)
+            #else
             let n = recv(fd, base + offset, count - offset, 0)
+            #endif
             if n < 0 {
                 if errno == EINTR { continue }
                 throw TransportError("corndogs: read failed: \(String(cString: strerror(errno)))")
@@ -373,13 +407,13 @@ private func readExact(_ fd: Int32, _ count: Int) throws -> [UInt8]? {
 }
 
 /// Reads one length-prefixed frame; nil on a clean close at a frame boundary.
-private func readFrame(_ fd: Int32) throws -> [UInt8]? {
-    guard let head = try readExact(fd, 4) else { return nil }
+private func readFrame(_ tls: UnsafeMutableRawPointer?, _ fd: Int32) throws -> [UInt8]? {
+    guard let head = try readExact(tls, fd, 4) else { return nil }
     let length = (UInt32(head[0]) << 24) | (UInt32(head[1]) << 16) | (UInt32(head[2]) << 8) | UInt32(head[3])
     if length > UInt32(maxFrame) {
         throw TransportError("corndogs: frame too large (\(length))")
     }
-    guard let body = try readExact(fd, Int(length)) else {
+    guard let body = try readExact(tls, fd, Int(length)) else {
         throw TransportError("corndogs: connection closed mid-frame")
     }
     return body

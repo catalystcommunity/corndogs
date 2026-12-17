@@ -160,7 +160,7 @@ defmodule Corndogs.Transport do
   def init({addr, opts}) do
     {host, port} = split_addr(addr)
     timeout = Keyword.get(opts, :connect_timeout, @default_connect_timeout)
-    {:ok, %{host: host, port: port, timeout: timeout, socket: nil, next_id: 0}}
+    {:ok, %{host: host, port: port, timeout: timeout, token_file: opts[:token_file], ca_file: opts[:ca_file], socket: nil, next_id: 0}}
   end
 
   @impl GenServer
@@ -195,6 +195,23 @@ defmodule Corndogs.Transport do
     :ok
   end
 
+  defp ensure_socket(%{socket: nil, token_file: path, ca_file: ca} = state)
+       when not is_nil(path) or not is_nil(ca) do
+    roots = if ca, do: [cacertfile: String.to_charlist(ca)], else: [cacerts: :public_key.cacerts_get()]
+    opts = [:binary, active: false, verify: :verify_peer, server_name_indication: state.host,
+            customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]]
+    with {:ok, _} <- Application.ensure_all_started(:ssl),
+         {:ok, sock} <- :ssl.connect(state.host, state.port, opts ++ roots, state.timeout) do
+      socket = {:ssl, sock}
+      if is_nil(path) or authenticate(socket, path, state.timeout) do
+        {:ok, socket, %{state | socket: socket}}
+      else
+        close_socket(socket)
+        {:error, :authentication_failed}
+      end
+    end
+  end
+
   defp ensure_socket(%{socket: nil, host: host, port: port, timeout: timeout} = state) do
     case :gen_tcp.connect(host, port, [:binary, active: false, packet: :raw], timeout) do
       {:ok, socket} ->
@@ -208,6 +225,19 @@ defmodule Corndogs.Transport do
 
   defp ensure_socket(%{socket: socket} = state), do: {:ok, socket, state}
 
+  defp authenticate({:ssl, sock} = socket, path, timeout) do
+    with {:ok, token} <- File.read(path),
+         :ok <- write_frame(socket, encode_envelope("CorndogsService", "$hello", 0, <<>>, String.trim(token))),
+         {:ok, <<len::32>>} when len in 1..4096 <- :ssl.recv(sock, 4, timeout),
+         {:ok, frame} <- :ssl.recv(sock, len, timeout),
+         {:ok, {"$authenticated", _}} <- parse_response(frame) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp close_socket({:ssl, sock}), do: :ssl.close(sock)
   defp close_socket(nil), do: :ok
   defp close_socket(socket), do: :gen_tcp.close(socket)
 
@@ -220,25 +250,31 @@ defmodule Corndogs.Transport do
   defp write_frame(_socket, env) when byte_size(env) > @max_frame,
     do: {:error, {:frame_too_large, byte_size(env)}}
 
+  defp write_frame({:ssl, sock}, env), do: :ssl.send(sock, <<byte_size(env)::32, env::binary>>)
+
   defp write_frame(socket, env) do
     :gen_tcp.send(socket, <<byte_size(env)::big-unsigned-integer-size(32), env::binary>>)
   end
 
+  defp receive_bytes({:ssl, sock}, len), do: :ssl.recv(sock, len)
+  defp receive_bytes(socket, len), do: :gen_tcp.recv(socket, len)
+
   defp read_frame(socket) do
-    with {:ok, len_bin} <- :gen_tcp.recv(socket, 4) do
+    with {:ok, len_bin} <- receive_bytes(socket, 4) do
       <<len::big-unsigned-integer-size(32)>> = len_bin
 
       cond do
         len > @max_frame -> {:error, {:frame_too_large, len}}
         len == 0 -> {:ok, <<>>}
-        true -> :gen_tcp.recv(socket, len)
+        true -> receive_bytes(socket, len)
       end
     end
   end
 
   # --- envelope -------------------------------------------------------------
 
-  defp encode_envelope(service, op, id, req) do
+  defp encode_envelope(service, op, id, req, token \\ nil) do
+    auth = if token, do: [{{:text, "auth"}, {:text, token}}], else: []
     Cbor.encode(
       {:map,
        [
@@ -247,7 +283,7 @@ defmodule Corndogs.Transport do
          {{:text, "op"}, {:text, op}},
          {{:text, "id"}, {:int, id}},
          {{:text, "payload"}, {:tag, @tag_encoded_cbor, {:bytes, req}}}
-       ]}
+       ] ++ auth}
     )
   end
 

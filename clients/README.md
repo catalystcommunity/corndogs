@@ -28,9 +28,33 @@ response, err := client.SubmitTask(ctx, corndogs.SubmitTaskRequest{
 
 Use `corndogs.NewCluster` in Go when you have multiple seed nodes.
 
-The server can serve TLS. The Go client (`corndogs.NewTLS`) and the Rust client
-(the `tls` cargo feature) support TLS. The other clients do not support TLS at
-this time.
+## Authenticate a client
+
+All fourteen clients support verified TLS and a token at connection setup.
+Use the [server instructions](../docs/security.md) to create a token.
+Give the client the token file. Use the system trust store or supply a trusted CA.
+Reconnect clients after you change credentials.
+
+| Client | Configuration |
+|---|---|
+| Go | Set `TLSConfig` and `Token func() (string, error)` on `StreamTransport` or `ClusterTransport`. Pass the transport to `NewCorndogsClient`. Return the token without a newline. |
+| Rust | Enable the `tls` feature. Use `ConnectOptions::new().tls(TlsOptions::ca_file(ca)).token_file(path)` with `Transport::connect_options`. |
+| Python | Use `TcpTransport(addr, token_file=path, ca_file=ca)` or `await AsyncTcpTransport.connect(addr, token_file=path, ca_file=ca)`. |
+| Ruby | Use `TcpTransport.new(addr, token_file: path, ca_file: ca)`. |
+| TypeScript | Use `new TcpTransport(addr, {tokenFile: path, caFile: ca})`. |
+| Dart | Use `TcpTransport.connect(addr, tokenFile: path, caFile: ca)`. |
+| Elixir | Use `Corndogs.Transport.connect(addr, token_file: path, ca_file: ca)`. |
+| Java | Use `new TcpTransport(addr, 5000, Path.of(path), context)`. Use a trusted SSLContext or null for system trust. |
+| Kotlin | Use `TcpTransport(addr, tokenFile = File(path))`. Set `tls` for a custom SSLContext. |
+| C# | Use `new TcpTransport(addr, null, path)` or `AsyncTcpTransport.ConnectAsync(addr, null, path)`. Install the CA in the system trust store. |
+| C | Build with `-DCORNDOGS_TLS -lssl -lcrypto`. Use `corndogs_transport_secure(addr, ca, path)`. |
+| Zig | Set `pub const corndogs_tls = true;` in the root module. Link libc, ssl and crypto. Include the directory with `corndogs_tls.h`. Use `Transport.connectOptions(allocator, addr, path, ca)`. |
+| Swift | Build with `CORNDOGS_BUILD_TLS=1`. Use `TcpTransport(addr, tokenFile: path, caFile: ca)`. |
+| OCaml | Build with `CORNDOGS_BUILD_TLS=1`. Use `Transport.connect ~token_file:path ~ca_file:ca addr`. |
+
+Install the OpenSSL development package for secure C, Zig, Swift and OCaml builds.
+For Go and Rust clusters, list all permitted destinations as seeds. Include each advertised address.
+Authenticated clients only follow redirects to those seeds.
 
 
 ## Resilience operations

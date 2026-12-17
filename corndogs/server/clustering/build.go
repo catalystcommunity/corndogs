@@ -37,12 +37,17 @@ func Setup(s Settings, fsCfg filestore.Config) (*ClusteredStore, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
+	secure, err := peerTLS(s)
+	if err != nil {
+		return nil, err
+	}
 	local := filestore.NewBoltStore(fsCfg)
 	localCleanup, err := local.Initialize()
 	if err != nil {
 		return nil, err
 	}
 	tr := NewTCPTransport(s.NodeID, s.Listen, s.PeerAddr, s.RPCAdvertise)
+	tr.secure = secure
 	rep, err := Build(s, local, fsCfg.DataDir, tr, seedFromID(s.NodeID))
 	if err != nil {
 		tr.Close()

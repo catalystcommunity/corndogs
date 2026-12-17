@@ -5,7 +5,7 @@
  * The feature-test macro exposes getaddrinfo/socket under a strict `-std=c11`;
  * it must precede the first system header, so it leads the file.
  */
-#define _POSIX_C_SOURCE 200112L
+#define _POSIX_C_SOURCE 200809L
 
 #include "transport.h"
 
@@ -38,7 +38,14 @@
 #define CORNDOGS_CONTROL_SERVICE "CorndogsService"
 #define CORNDOGS_OP_PING "$ping" /* control-plane heartbeat op; never collides with app ops */
 
+#ifdef CORNDOGS_TLS
+#include "corndogs_tls.h"
+#endif
 struct corndogs_transport {
+#ifdef CORNDOGS_TLS
+    char *ca, *token_file;
+    void *tls;
+#endif
     char *host;
     char *port;
     double connect_timeout;
@@ -139,6 +146,16 @@ static int dial(corndogs_transport_t *t) {
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef CORNDOGS_TLS
+    if (t->token_file) {
+        t->tls = cd_tls_open(fd, t->host, t->ca, t->token_file);
+        if (!t->tls) {
+            close(fd);
+            corndogs_set_error(t, "TLS or authentication failed");
+            return -1;
+        }
+    }
+#endif
     t->fd = fd;
     return 0;
 }
@@ -152,15 +169,23 @@ static int ensure_conn_locked(corndogs_transport_t *t) {
  * re-dials. Caller holds t->mu. */
 static void teardown_locked(corndogs_transport_t *t) {
     if (t->fd >= 0) {
+#ifdef CORNDOGS_TLS
+        cd_tls_free(t->tls);
+        t->tls = NULL;
+#endif
         close(t->fd);
         t->fd = -1;
     }
 }
 
-static int write_full(int fd, const uint8_t *buf, size_t n) {
+static int write_full(corndogs_transport_t *t, const uint8_t *buf, size_t n) {
     size_t off = 0;
     while (off < n) {
-        ssize_t w = write(fd, buf + off, n - off);
+        ssize_t w =
+#ifdef CORNDOGS_TLS
+            t->tls ? cd_tls_write(t->tls, buf + off, (int)(n-off)) :
+#endif
+            write(t->fd, buf + off, n - off);
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -171,10 +196,14 @@ static int write_full(int fd, const uint8_t *buf, size_t n) {
     return 0;
 }
 
-static int read_full(int fd, uint8_t *buf, size_t n) {
+static int read_full(corndogs_transport_t *t, uint8_t *buf, size_t n) {
     size_t off = 0;
     while (off < n) {
-        ssize_t r = read(fd, buf + off, n - off);
+        ssize_t r =
+#ifdef CORNDOGS_TLS
+            t->tls ? cd_tls_read(t->tls, buf + off, (int)(n-off)) :
+#endif
+            read(t->fd, buf + off, n - off);
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -188,24 +217,24 @@ static int read_full(int fd, uint8_t *buf, size_t n) {
 /* --- framing: 4-byte big-endian length prefix + payload, the canonical CSIL
  * StreamCarrier framing (identical to the Go and Python carriers). --- */
 
-static int write_frame(int fd, const uint8_t *b, size_t n) {
+static int write_frame(corndogs_transport_t *t, const uint8_t *b, size_t n) {
     if (n > CORNDOGS_MAX_FRAME) return -1;
     uint8_t prefix[4] = {
         (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n
     };
-    if (write_full(fd, prefix, 4)) return -1;
-    return write_full(fd, b, n);
+    if (write_full(t, prefix, 4)) return -1;
+    return write_full(t, b, n);
 }
 
-static int read_frame(int fd, uint8_t **out, size_t *out_len) {
+static int read_frame(corndogs_transport_t *t, uint8_t **out, size_t *out_len) {
     uint8_t prefix[4];
-    if (read_full(fd, prefix, 4)) return -1;
+    if (read_full(t, prefix, 4)) return -1;
     uint32_t n = ((uint32_t)prefix[0] << 24) | ((uint32_t)prefix[1] << 16) |
                  ((uint32_t)prefix[2] << 8) | (uint32_t)prefix[3];
     if (n > CORNDOGS_MAX_FRAME) return -1;
     uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
     if (!buf) return -1;
-    if (n && read_full(fd, buf, n)) {
+    if (n && read_full(t, buf, n)) {
         free(buf);
         return -1;
     }
@@ -256,7 +285,7 @@ static int corndogs_transport_call_reply(void *self, const char *service, const 
         return -1;
     }
 
-    if (write_frame(t->fd, env.data, env.len)) {
+    if (write_frame(t, env.data, env.len)) {
         csilc_buf_dispose(&env);
         /* The request may have reached the server. It is not sent again:
          * a legacy mutation could run twice. */
@@ -269,7 +298,7 @@ static int corndogs_transport_call_reply(void *self, const char *service, const 
 
     uint8_t *frame = NULL;
     size_t frame_len = 0;
-    if (read_frame(t->fd, &frame, &frame_len)) {
+    if (read_frame(t, &frame, &frame_len)) {
         corndogs_set_error(t, "corndogs: outcome uncertain: connection closed");
         teardown_locked(t);
         pthread_mutex_unlock(&t->mu);
@@ -381,6 +410,18 @@ corndogs_transport_t *corndogs_transport_connect(const char *addr, double connec
     return t;
 }
 
+#ifdef CORNDOGS_TLS
+corndogs_transport_t *corndogs_transport_secure(const char *addr, const char *ca, const char *token_file) {
+    if (!token_file) return NULL;
+    corndogs_transport_t *t = corndogs_transport_connect(addr, 0);
+    if (t && (!(t->token_file = strdup(token_file)) || (ca && !(t->ca = strdup(ca))))) {
+        corndogs_transport_close(t);
+        return NULL;
+    }
+    return t;
+}
+#endif
+
 CsilgenTransport corndogs_transport_seam(corndogs_transport_t *t) {
     CsilgenTransport seam;
     seam.call = corndogs_transport_call;
@@ -418,6 +459,10 @@ void corndogs_transport_close(corndogs_transport_t *t) {
 
     pthread_mutex_destroy(&t->mu);
     pthread_mutex_destroy(&t->hb_mu);
+#ifdef CORNDOGS_TLS
+    free(t->ca);
+    free(t->token_file);
+#endif
     free(t->host);
     free(t->port);
     free(t);

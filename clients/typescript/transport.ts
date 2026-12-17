@@ -28,6 +28,8 @@
 // synchronous `ServiceTransport` would require blocking I/O tricks that
 // aren't idiomatic here.
 
+import * as tls from "node:tls";
+import { readFileSync } from "node:fs";
 import * as net from "node:net";
 import type { AsyncServiceTransport } from "./client.async.gen.ts";
 import {
@@ -72,6 +74,8 @@ export class ServiceError extends Error {
 }
 
 export interface TcpTransportOptions {
+  tokenFile?: string;
+  caFile?: string;
   /** Dial timeout in milliseconds. Default 5000. */
   connectTimeoutMs?: number;
 }
@@ -145,7 +149,7 @@ export class TcpTransport implements AsyncServiceTransport {
 
   private hbController: AbortController | null = null;
 
-  constructor(addr: string, options: TcpTransportOptions = {}) {
+  constructor(addr: string, private readonly options: TcpTransportOptions = {}) {
     const { host, port } = splitAddr(addr);
     this.host = host;
     this.port = port;
@@ -172,7 +176,14 @@ export class TcpTransport implements AsyncServiceTransport {
 
   private dial(): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
-      const socket = net.createConnection({ host: this.host, port: this.port });
+      const { tokenFile, caFile } = this.options;
+      const secure = tokenFile !== undefined || caFile !== undefined;
+      const endpoint = {host: this.host, port: this.port};
+      const socket = secure ? tls.connect({
+        ...endpoint, rejectUnauthorized: true,
+        servername: net.isIP(this.host) ? undefined : this.host,
+        ca: caFile === undefined ? undefined : readFileSync(caFile),
+      }) : net.createConnection(endpoint);
       let settled = false;
 
       const timer = setTimeout(() => {
@@ -189,7 +200,38 @@ export class TcpTransport implements AsyncServiceTransport {
         reject(new TransportError(err.message));
       });
 
-      socket.once("connect", () => {
+      socket.once(secure ? "secureConnect" : "connect", () => {
+        if (tokenFile === undefined) return ready();
+        try {
+          const env = encodeValue(new Map<CborValue, CborValue>([
+            ["v", 1], ["service", "CorndogsService"], ["op", "$hello"], ["id", 0],
+            ["auth", readFileSync(tokenFile, "utf8").trim()],
+            ["payload", {tag: TAG_ENCODED_CBOR, value: new Uint8Array()} as CborTag],
+          ]));
+          const prefix = Buffer.alloc(4);
+          prefix.writeUInt32BE(env.length);
+          let buf = Buffer.alloc(0);
+          const receive = (chunk: Buffer) => {
+            buf = Buffer.concat([buf, chunk]);
+            if (buf.length < 4) return;
+            const n = buf.readUInt32BE();
+            if (n > 4096) return socket.destroy(new TransportError("invalid handshake"));
+            if (buf.length < n + 4) return;
+            socket.off("data", receive);
+            try {
+              const ack = decode(buf.subarray(4));
+              if (asNumber(mapGet(ack, "status")!) === 0 && mapGet(ack, "variant") === "$authenticated") return ready();
+            } catch { /* fail closed */ }
+            socket.destroy(new TransportError("authentication failed"));
+          };
+          socket.on("data", receive);
+          socket.write(Buffer.concat([prefix, env]));
+        } catch {
+          socket.destroy(new TransportError("authentication failed"));
+        }
+      });
+
+      const ready = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -201,7 +243,7 @@ export class TcpTransport implements AsyncServiceTransport {
         socket.on("error", (err: Error) => this.teardown(new TransportError(err.message)));
         socket.on("close", () => this.teardown(new TransportError("corndogs: connection closed")));
         resolve(socket);
-      });
+      };
     });
   }
 

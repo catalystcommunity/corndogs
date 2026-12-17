@@ -14,7 +14,7 @@ func NewRootCommand() *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 	}
-	cmd.AddCommand(newRunCommand(), newSubmitTaskCommand(), newTimeoutCommand())
+	cmd.AddCommand(newRunCommand(), newSubmitTaskCommand(), newTimeoutCommand(), newTokenCommand())
 	return cmd
 }
 

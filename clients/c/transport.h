@@ -64,6 +64,9 @@ const char *corndogs_transport_last_error(const corndogs_transport_t *t);
 /* corndogs_transport_close stops any background heartbeat, closes the
  * connection, and frees t. */
 void corndogs_transport_close(corndogs_transport_t *t);
+#ifdef CORNDOGS_TLS
+corndogs_transport_t *corndogs_transport_secure(const char *addr, const char *ca, const char *token_file);
+#endif
 
 /* --- heartbeat: one-shot, sync, and background forms ---------------------- */
 

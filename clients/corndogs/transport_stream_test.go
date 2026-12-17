@@ -193,6 +193,7 @@ func TestClusterRefusalClassification(t *testing.T) {
 		{7, "not-leader leader=node:5080", true, true},
 		{6, "not-leader leader=node:5080", true, true},
 		{7, "no quorum", false, true},
+		{3, "credential revoked", false, true},
 		{6, "commit timeout", false, false},
 		{6, "internal error mentioning not-leader", false, false},
 	} {
@@ -204,5 +205,15 @@ func TestClusterRefusalClassification(t *testing.T) {
 		if errors.Is(err, ErrNotApplied) != tc.notApplied || IsUncertain(err) == tc.notApplied {
 			t.Errorf("%v: unexpected retry classification", err)
 		}
+	}
+}
+
+func TestAuthenticatedRedirects(t *testing.T) {
+	tr := ClusterTransport{Seeds: []string{"tcp://one:5080", "two:5080"}, Token: func() (string, error) { return "test", nil }}
+	if !tr.allowedTarget("two:5080") || !tr.allowedTarget("one:5080") || tr.allowedTarget("three:5080") || tr.allowedTarget("two:5090") {
+		t.Fatal("authenticated redirect must match a seed")
+	}
+	if retryable("GetServerInfo", &TransportStatusError{Status: 3}) {
+		t.Fatal("revocation is final")
 	}
 }

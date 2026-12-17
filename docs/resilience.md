@@ -162,6 +162,7 @@ submission_key)` during the retention period.
 | 6 | operation conflict | Same operation id, different request |
 | 7 | task not found | No live or archived task has the UUID |
 | 8 | claim superseded | A replayed claim no longer holds the task |
+| 9 | permission denied | The token does not permit this operation |
 
 A ServiceError is final. Do not retry it as a transport failure.
 

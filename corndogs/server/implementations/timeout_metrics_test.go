@@ -24,6 +24,7 @@ func TestTimeoutMetrics(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(closeStore)
 		checkTimeoutMetrics(t, s)
+		checkSweepClock(t, s)
 	})
 	t.Run("postgres", func(t *testing.T) {
 		if os.Getenv("CORNDOGS_TEST_POSTGRES") != "1" {
@@ -41,6 +42,7 @@ func TestTimeoutMetrics(t *testing.T) {
 		require.NoError(t, tx.Exec("CREATE TEMP TABLE tasks (LIKE public.tasks INCLUDING ALL)").Error)
 		postgresstore.DB = tx
 		checkTimeoutMetrics(t, s)
+		checkSweepClock(t, s)
 	})
 }
 
@@ -115,4 +117,30 @@ func readTimeoutMetrics(t *testing.T, registry *prometheus.Registry) (float64, m
 		}
 	}
 	return calls, tasks
+}
+
+func checkSweepClock(t *testing.T, s store.Store) {
+	t.Run("clock", func(t *testing.T) {
+		defer func() { require.NoError(t, store.ConfigureSweep()) }()
+		for _, mode := range []string{"server", "bounded", "client"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Setenv("CORNDOGS_SWEEP_CLOCK", mode)
+				require.NoError(t, store.ConfigureSweep())
+				ctx := context.Background()
+				_, err := s.SubmitTask(ctx, &api.SubmitTaskRequest{Queue: mode, CurrentState: "leased", AutoTargetState: "ready", Timeout: 3600})
+				require.NoError(t, err)
+				out, err := s.CleanUpTimedOut(ctx, &api.CleanUpTimedOutRequest{Queue: mode, AtTime: time.Now().Add(2 * time.Hour).UnixNano()})
+				switch mode {
+				case "bounded":
+					require.Error(t, err)
+				case "server":
+					require.NoError(t, err)
+					require.Zero(t, out.TimedOut)
+				case "client":
+					require.NoError(t, err)
+					require.Equal(t, int64(1), out.TimedOut)
+				}
+			})
+		}
+	})
 }

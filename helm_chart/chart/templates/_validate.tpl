@@ -5,6 +5,28 @@ embedded bbolt data file is owned by a single process and cannot be shared
 across pods, so the file backend is single-replica only.
 */}}
 {{- define "corndogs.validateStorage" -}}
+{{- $peerTLS := .Values.peerTLS | default dict -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $sweep := .Values.sweep | default dict -}}
+{{- if not (has (default "client" $sweep.clock) (list "client" "server" "bounded")) -}}
+  {{- fail "Invalid sweep.clock" -}}
+{{- end -}}
+{{- if or $peerTLS.secretName $peerTLS.nodeID $peerTLS.peers $peerTLS.rpcAdvertise -}}
+  {{- if .Values.timeoutCron.enabled -}}
+    {{- fail "Use a cluster-aware coordinator for sweeps. Disable timeoutCron for peer TLS." -}}
+  {{- end -}}
+  {{- if or (ne .Values.storage.backend "file") (not $peerTLS.secretName) (not $peerTLS.nodeID) (not $peerTLS.peers) (not $peerTLS.rpcAdvertise) -}}
+    {{- fail "Peer TLS requires storage.backend=file and peerTLS.secretName, nodeID, peers and rpcAdvertise" -}}
+  {{- end -}}
+{{- end -}}
+{{- if $auth.secretName -}}
+  {{- if and (not .Values.tls.enabled) (not $auth.allowInsecure) -}}
+    {{- fail "RPC authentication requires tls.enabled" -}}
+  {{- end -}}
+  {{- if and .Values.timeoutCron.enabled (or (not $auth.timeoutSecretName) (not .Values.tls.enabled)) -}}
+    {{- fail "The authenticated timeout CronJob requires TLS and auth.timeoutSecretName" -}}
+  {{- end -}}
+{{- end -}}
 {{- range $name, $policy := dict "submissionKeyPolicy" .Values.resilience.submissionKeyPolicy "taskGuardPolicy" .Values.resilience.taskGuardPolicy -}}
   {{- if not (has $policy (list "compatibility" "required")) -}}
     {{- fail (printf "\n\ncorndogs: resilience.%s=%q is not valid.\nChoose \"compatibility\" (accept released clients) or \"required\" (reject legacy requests).\n\nTo fix:\n  --set resilience.%s=compatibility\n" $name $policy $name) -}}

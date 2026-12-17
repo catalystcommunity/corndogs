@@ -20,12 +20,14 @@ Dependency-free (uses the package's own CBOR codec).
 from __future__ import annotations
 
 import asyncio
+import ssl
 import struct
 from typing import Callable, Dict, Optional
 
 from .codec import CborTag, cbor_decode, cbor_encode
 from .transport import (
     TransportError,
+    _hello, _check_auth,
     _CONTROL_SERVICE,
     _MAX_FRAME,
     _OP_PING,
@@ -40,7 +42,9 @@ class AsyncTcpTransport:
     """Async CSIL-RPC transport. Build with ``await AsyncTcpTransport.connect(addr)``.
     Implements the generated ``AsyncTransport`` protocol (``async call``)."""
 
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(self, host: str, port: int, *, token_file=None, ca_file=None) -> None:
+        self._token = token_file
+        self._tls = ssl.create_default_context(cafile=ca_file) if token_file is not None or ca_file is not None else None
         self._host = host
         self._port = port
         self._reader: Optional[asyncio.StreamReader] = None
@@ -52,9 +56,9 @@ class AsyncTcpTransport:
         self._lock = asyncio.Lock()
 
     @classmethod
-    async def connect(cls, addr: str) -> "AsyncTcpTransport":
+    async def connect(cls, addr: str, *, token_file=None, ca_file=None) -> "AsyncTcpTransport":
         host, port = _split_addr(addr)
-        t = cls(host, port)
+        t = cls(host, port, token_file=token_file, ca_file=ca_file)
         await t._ensure()
         return t
 
@@ -62,7 +66,20 @@ class AsyncTcpTransport:
         async with self._lock:
             if self._writer is not None:
                 return
-            self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
+            reader, writer = await asyncio.open_connection(self._host, self._port, ssl=self._tls)
+            if self._token is not None:
+                try:
+                    hello = _hello(self._token)
+                    writer.write(struct.pack(">I", len(hello)) + hello)
+                    await writer.drain()
+                    n, = struct.unpack(">I", await asyncio.wait_for(reader.readexactly(4), 5))
+                    if n > 4096:
+                        raise TransportError("invalid handshake")
+                    _check_auth(await asyncio.wait_for(reader.readexactly(n), 5))
+                except BaseException:
+                    writer.close()
+                    raise
+            self._reader, self._writer = reader, writer
             self._read_task = asyncio.ensure_future(self._read_loop(self._reader))
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:

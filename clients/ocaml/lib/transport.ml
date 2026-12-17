@@ -31,12 +31,20 @@ let default_heartbeat_interval = 15.0 (* seconds *)
 let control_service = "CorndogsService"
 let op_ping = "$ping" (* control-plane heartbeat op (never collides with app ops) *)
 
+type tls
+external tls_open : Unix.file_descr -> string -> string -> string -> tls = "corndogs_tls_open"
+external tls_close : tls -> unit = "corndogs_tls_close"
+external tls_io : tls -> bytes -> int -> int -> bool -> int = "corndogs_tls_io"
+type channel = Unix.file_descr * tls option
+
 type t = {
+  token_file : string option;
+  ca_file : string;
   host : string;
   port : int;
   connect_timeout : float;
   mutex : Mutex.t; (* guards fd + next_id: one call in flight at a time *)
-  mutable fd : Unix.file_descr option;
+  mutable fd : channel option;
   mutable next_id : int64;
   mutable hb_stop : bool ref option; (* set while a background heartbeat thread runs *)
 }
@@ -52,9 +60,9 @@ let split_addr (addr : string) : string * int =
 
 (* [connect addr] builds a transport for "host:port". Dialing is lazy: no
    socket is opened until the first [call]. *)
-let connect ?(connect_timeout = default_connect_timeout) (addr : string) : t =
+let connect ?token_file ?(ca_file = "") ?(connect_timeout = default_connect_timeout) (addr : string) : t =
   let host, port = split_addr addr in
-  { host; port; connect_timeout; mutex = Mutex.create (); fd = None; next_id = 0L; hb_stop = None }
+  { host; port; token_file; ca_file; connect_timeout; mutex = Mutex.create (); fd = None; next_id = 0L; hb_stop = None }
 
 (* --- socket I/O -------------------------------------------------------- *)
 
@@ -85,26 +93,26 @@ let dial (host : string) (port : int) (timeout : float) : Unix.file_descr =
      (try Unix.close fd with _ -> ());
      raise e)
 
-let rec write_all (fd : Unix.file_descr) (b : bytes) (off : int) (len : int) : unit =
+let rec write_all (fd : channel) (b : bytes) (off : int) (len : int) : unit =
   if off < len then
-    let n = try Unix.write fd b off (len - off) with Unix.Unix_error (Unix.EINTR, _, _) -> 0 in
+    let n = try match fd with _, Some s -> tls_io s b off (len - off) true | sock, None -> Unix.write sock b off (len - off) with Unix.Unix_error (Unix.EINTR, _, _) -> 0 in
     write_all fd b (off + n) len
 
 (* Reads exactly [n] bytes, or returns [None] on a clean EOF before any byte of
    this read (a "connection closed" signal, mirroring the Go/Python carriers). *)
-let read_exact (fd : Unix.file_descr) (n : int) : bytes option =
+let read_exact (fd : channel) (n : int) : bytes option =
   let buf = Bytes.create n in
   let rec loop off =
     if off >= n then Some buf
     else
-      let r = try Unix.read fd buf off (n - off) with Unix.Unix_error (Unix.EINTR, _, _) -> -1 in
+      let r = try match fd with _, Some s -> tls_io s buf off (n - off) false | sock, None -> Unix.read sock buf off (n - off) with Unix.Unix_error (Unix.EINTR, _, _) -> -1 in
       if r = 0 then None
       else if r < 0 then loop off
       else loop (off + r)
   in
   loop 0
 
-let write_frame (fd : Unix.file_descr) (payload : bytes) : unit =
+let write_frame (fd : channel) (payload : bytes) : unit =
   let len = Bytes.length payload in
   if len > max_frame then failwith (Printf.sprintf "corndogs: frame too large (%d)" len);
   let prefix = Bytes.create 4 in
@@ -115,7 +123,7 @@ let write_frame (fd : Unix.file_descr) (payload : bytes) : unit =
   write_all fd prefix 0 4;
   write_all fd payload 0 len
 
-let read_frame (fd : Unix.file_descr) : bytes option =
+let read_frame (fd : channel) : bytes option =
   match read_exact fd 4 with
   | None -> None
   | Some hdr ->
@@ -162,17 +170,25 @@ let parse_response (frame : bytes) =
 
 (* --- connection lifecycle ------------------------------------------------ *)
 
-let ensure_fd (t : t) : Unix.file_descr =
+let ensure_fd (t : t) : channel =
   match t.fd with
   | Some fd -> fd
   | None ->
     let fd = dial t.host t.port t.connect_timeout in
+    let tls = match t.token_file with
+      | None when t.ca_file = "" -> None
+      | None -> Unix.close fd; failwith "a token file is required with a CA file"
+      | Some path ->
+        (try Some (tls_open fd t.host t.ca_file path)
+         with e -> Unix.close fd; raise e)
+    in
+    let fd = fd, tls in
     t.fd <- Some fd;
     fd
 
 let reset (t : t) : unit =
   (match t.fd with
-   | Some fd -> ( try Unix.close fd with _ -> ())
+   | Some (fd, tls) -> Option.iter tls_close tls; ( try Unix.close fd with _ -> ())
    | None -> ());
   t.fd <- None
 

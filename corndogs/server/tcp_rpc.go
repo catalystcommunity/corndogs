@@ -29,17 +29,20 @@ const maxConcurrentPerConn = 256
 // serveCSILRPCTCP accepts connections on ln and serves CSIL-RPC on each until ln
 // is closed.
 func serveCSILRPCTCP(ln net.Listener, svc api.CorndogsService) error {
+	return serveRPC(ln, svc, nil)
+}
+func serveRPC(ln net.Listener, svc api.CorndogsService, auth *authenticator) error {
 	routes := buildRPCRoutes(svc)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go serveConn(conn, routes)
+		go serveConn(conn, routes, auth)
 	}
 }
 
-func serveConn(conn net.Conn, routes map[string]rpcHandlerFunc) {
+func serveConn(conn net.Conn, routes map[string]rpcHandlerFunc, auth *authenticator) {
 	defer logging.LogPanic()
 	raw := conn
 	if tc, ok := conn.(*tls.Conn); ok {
@@ -52,6 +55,13 @@ func serveConn(conn net.Conn, routes map[string]rpcHandlerFunc) {
 	// Close of the connection cancels its active store operations.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if auth != nil {
+		s := auth.authenticate(conn)
+		if s == nil {
+			return
+		}
+		ctx = context.WithValue(ctx, sessionKey{}, s)
+	}
 
 	carrier, err := csilrpc.NewStreamCarrierWithMaxFrame(conn, config.MaxRPCFrameBytes)
 	if err != nil {
@@ -116,6 +126,9 @@ func handleRPCFrame(ctx context.Context, routes map[string]rpcHandlerFunc, frame
 // profile did, threading the connection context so a dropped client cancels the
 // underlying store operation.
 func dispatchRPC(ctx context.Context, routes map[string]rpcHandlerFunc, req *csilrpc.RpcRequest) csilrpc.HandlerOutcome {
+	if outcome, ok := authorize(ctx, req.Op); !ok {
+		return outcome
+	}
 	switch req.Op {
 	case opHello:
 		return csilrpc.Reply("$hello-ack", nil)

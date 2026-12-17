@@ -213,8 +213,8 @@ examines them during a TLS handshake, at most once for each interval. A
 Kubernetes Secret update (an atomic symlink swap) is a change. If the new
 files do not load, Corndogs keeps the last good certificate and logs an error.
 
-The HTTP operations port (`CORNDOGS_HTTP_LISTEN`) stays plain HTTP. The
-cluster peer port (`CORNDOGS_CLUSTER_LISTEN`) does not use TLS.
+The operations port uses plain HTTP without authentication. The peer port
+supports separate [mutual TLS settings](../docs/security.md).
 
 Clients with TLS support:
 
@@ -223,7 +223,7 @@ Clients with TLS support:
 - The `corndogs timeout` and `corndogs submit-task` commands: `--tls`,
   `--tls-ca-file`, and `--tls-server-name`.
 
-The other language clients do not have TLS support at this time.
+All language clients support [TLS and token authentication](../clients/README.md).
 
 ## Health & metrics
 The HTTP operations address is `:8080` by default. Set `CORNDOGS_HTTP_LISTEN` to

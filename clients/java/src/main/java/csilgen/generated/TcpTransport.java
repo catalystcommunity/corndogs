@@ -66,7 +66,18 @@ public final class TcpTransport implements Transport, AutoCloseable {
         this(addr, DEFAULT_CONNECT_TIMEOUT_MILLIS);
     }
 
+    private final java.nio.file.Path tokenFile;
+    private final javax.net.ssl.SSLSocketFactory tls;
+
     public TcpTransport(String addr, int connectTimeoutMillis) {
+        this(addr, connectTimeoutMillis, null, null);
+    }
+
+    public TcpTransport(String addr, int connectTimeoutMillis, java.nio.file.Path tokenFile,
+                        javax.net.ssl.SSLContext context) {
+        this.tokenFile = tokenFile;
+        this.tls = context != null ? context.getSocketFactory() : tokenFile == null ? null :
+                (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
         int idx = addr.lastIndexOf(':');
         if (idx <= 0 || idx == addr.length() - 1) {
             throw new IllegalArgumentException("corndogs: address must be host:port, got " + addr);
@@ -88,9 +99,38 @@ public final class TcpTransport implements Transport, AutoCloseable {
         Socket s = new Socket();
         s.connect(new InetSocketAddress(host, port), connectTimeoutMillis);
         s.setTcpNoDelay(true);
-        socket = s;
-        in = new DataInputStream(s.getInputStream());
-        out = new DataOutputStream(s.getOutputStream());
+        try {
+            if (tls != null) {
+                var secure = (javax.net.ssl.SSLSocket) tls.createSocket(s, host, port, true);
+                s = secure;
+                var params = secure.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                secure.setSSLParameters(params);
+                secure.setSoTimeout(connectTimeoutMillis);
+                secure.startHandshake();
+            }
+            in = new DataInputStream(s.getInputStream());
+            out = new DataOutputStream(s.getOutputStream());
+            if (tokenFile != null) {
+                var hello = new CborMap(List.of(
+                    new CborEntry(new CborText("v"), new CborUint(1)),
+                    new CborEntry(new CborText("service"), new CborText("CorndogsService")),
+                    new CborEntry(new CborText("op"), new CborText("$hello")),
+                    new CborEntry(new CborText("id"), new CborUint(0)),
+                    new CborEntry(new CborText("auth"), new CborText(java.nio.file.Files.readString(tokenFile).strip())),
+                    new CborEntry(new CborText("payload"), new CborTag(TAG_ENCODED_CBOR, new CborBytes(new byte[0])))
+                ));
+                writeFrame(CsilCbor.encode(hello));
+                var ack = readFrame();
+                if (ack == null || !"$authenticated".equals(parseResponse(ack).variant()))
+                    throw new IOException("authentication failed");
+            }
+            s.setSoTimeout(0);
+            socket = s;
+        } catch (IOException | RuntimeException e) {
+            s.close();
+            throw e;
+        }
     }
 
     private void reset() {

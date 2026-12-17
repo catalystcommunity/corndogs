@@ -16,6 +16,7 @@ LANGS="${LANGS:-$ALL_LANGS}"   # For example: LANGS="go python"
 CATALYST_TOOLS="${CATALYST_TOOLS:-$HOME/.local/catalyst-tools}"
 [ -f "$CATALYST_TOOLS/env.sh" ] && . "$CATALYST_TOOLS/env.sh"
 
+if [[ -n "${CD_TEST_TOKEN:-}" ]]; then export CORNDOGS_BUILD_TLS=1; fi
 declare -A RESULT
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -63,7 +64,9 @@ run_go() {
 package main
 
 import (
-	"context"
+ "crypto/tls"
+ "strings"
+ "context"
 	"fmt"
 	"os"
 
@@ -72,7 +75,12 @@ import (
 
 func main() {
 	c := corndogs.New(os.Getenv("CORNDOGS_ADDR")) // CSIL-RPC over TCP, our shipped transport
-	ctx := context.Background()
+	if path:=os.Getenv("CD_TEST_TOKEN");path!=""{
+        c=corndogs.NewCorndogsClient(&corndogs.StreamTransport{Addr:os.Getenv("CORNDOGS_ADDR"),TLSConfig:&tls.Config{},Token:func()(string,error){
+            data,err:=os.ReadFile(path);return strings.TrimSpace(string(data)),err
+        }})
+    }
+    ctx := context.Background()
 	if _, err := c.SubmitTask(ctx, corndogs.SubmitTaskRequest{
 		Queue: "e2e-go", CurrentState: "s", AutoTargetState: "w", Timeout: -1, Payload: []byte("hi"),
 	}); err != nil {
@@ -131,7 +139,15 @@ import os
 from corndogs import CorndogsClient, SubmitTaskRequest, GetNextTaskRequest
 from corndogs.transport import TcpTransport  # our shipped CSIL-RPC/TCP transport
 
-tr = TcpTransport(os.environ["CORNDOGS_ADDR"])
+import asyncio
+from corndogs.transport_async import AsyncTcpTransport
+async def check_async():
+    transport = await AsyncTcpTransport.connect(os.environ["CORNDOGS_ADDR"],
+        token_file=os.getenv("CD_TEST_TOKEN"), ca_file=os.getenv("CD_TEST_CA"))
+    await transport.ping()
+    await transport.close()
+asyncio.run(check_async())
+tr = TcpTransport(os.environ["CORNDOGS_ADDR"], token_file=os.getenv("CD_TEST_TOKEN"), ca_file=os.getenv("CD_TEST_CA"))
 client = CorndogsClient(tr)
 client.submit_task(SubmitTaskRequest(
     queue="e2e-py", current_state="s", auto_target_state="w",
@@ -175,7 +191,7 @@ run_ruby() {
 require "corndogs"
 require "transport"
 
-tr = TcpTransport.new(ENV.fetch("CORNDOGS_ADDR"))
+tr = TcpTransport.new(ENV.fetch("CORNDOGS_ADDR"), token_file: ENV["CD_TEST_TOKEN"], ca_file: ENV["CD_TEST_CA"])
 client = CorndogsClient.new(tr)
 
 client.submit_task(SubmitTaskRequest.new(
@@ -227,7 +243,11 @@ use corndogs::transport::Transport;
 
 fn main() {
     let addr = std::env::var("CORNDOGS_ADDR").expect("CORNDOGS_ADDR not set");
-    let tr = Transport::connect(addr).expect("connect"); // our shipped CSIL-RPC/TCP transport
+    let tr = if let Ok(path) = std::env::var("CD_TEST_TOKEN") {
+        use corndogs::transport::{ConnectOptions, TlsOptions};
+        Transport::connect_options(addr, ConnectOptions::new().token_file(path)
+            .tls(TlsOptions::ca_file(std::env::var("CD_TEST_CA").unwrap())))
+    } else { Transport::connect(addr) }.expect("connect"); // our shipped CSIL-RPC/TCP transport
     let client = CorndogsClient::new(tr);
 
     client.submit_task(SubmitTaskRequest {
@@ -278,7 +298,7 @@ name = "corndogs_rpc_test"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-corndogs = { path = "${CLIENTS}/rust" }
+corndogs = { path = "${CLIENTS}/rust", features = ["tls"] }
 EOF
   ( cd "$w" && cargo run -q ) >"$w/out.log" 2>&1 && pass rust || { fail rust; sed 's/^/    /' "$w/out.log" | tail -10; }
 }
@@ -297,7 +317,13 @@ int main(void) {
     const char *addr = getenv("CORNDOGS_ADDR");
     if (!addr) { fprintf(stderr, "CORNDOGS_ADDR not set\n"); return 1; }
 
+#ifdef CORNDOGS_TLS
+    corndogs_transport_t *tr = getenv("CD_TEST_TOKEN")
+        ? corndogs_transport_secure(addr, getenv("CD_TEST_CA"), getenv("CD_TEST_TOKEN"))
+        : corndogs_transport_connect(addr, 0);
+#else
     corndogs_transport_t *tr = corndogs_transport_connect(addr, 0);
+#endif
     if (!tr) { fprintf(stderr, "connect failed\n"); return 1; }
     CsilgenTransport client = corndogs_transport_seam(tr);
 
@@ -398,7 +424,7 @@ int main(void) {
     return 0;
 }
 CEOF
-  cc -std=c11 -o "$w/test" "$w/main.c" "${CLIENTS}/c/transport.c" -I"${CLIENTS}/c" -pthread \
+  cc -std=c11 -o "$w/test" "$w/main.c" "${CLIENTS}/c/transport.c" -I"${CLIENTS}/c" -pthread ${CD_TEST_TOKEN:+-DCORNDOGS_TLS -lssl -lcrypto} \
     >"$w/out.log" 2>&1 && "$w/test" >>"$w/out.log" 2>&1 && pass c || { fail c; sed 's/^/    /' "$w/out.log" | tail -10; }
 }
 
@@ -414,7 +440,7 @@ import 'package:corndogs/transport.dart'; // our shipped CSIL-RPC/TCP transport
 
 Future<void> main() async {
   final addr = Platform.environment['CORNDOGS_ADDR']!;
-  final tr = await TcpTransport.connect(addr);
+  final tr = await TcpTransport.connect(addr, tokenFile: Platform.environment['CD_TEST_TOKEN'], caFile: Platform.environment['CD_TEST_CA']);
   tr.startHeartbeat();
   final client = CorndogsAsyncClient(tr);
   try {
@@ -489,7 +515,9 @@ using corndogs;
 
 var addr = Environment.GetEnvironmentVariable("CORNDOGS_ADDR")
     ?? throw new InvalidOperationException("CORNDOGS_ADDR not set");
-var client = Corndogs.Connect(addr); // our shipped CSIL-RPC/TCP transport (Transport.cs)
+await using (var tr = await AsyncTcpTransport.ConnectAsync(addr, null, Environment.GetEnvironmentVariable("CD_TEST_TOKEN")))
+    await tr.PingAsync();
+var client = new CorndogsClient(new TcpTransport(addr, null, tokenFile: Environment.GetEnvironmentVariable("CD_TEST_TOKEN"))); // our shipped CSIL-RPC/TCP transport (Transport.cs)
 
 client.SubmitTask(new SubmitTaskRequest
 {
@@ -568,7 +596,7 @@ defmodule CorndogsRpcTest.MixProject do
 end
 EOF
   cat >"$w/run.exs" <<'EXEOF'
-transport = Corndogs.Transport.connect(System.get_env("CORNDOGS_ADDR"))
+transport = Corndogs.Transport.connect(System.get_env("CORNDOGS_ADDR"), token_file: System.get_env("CD_TEST_TOKEN"), ca_file: System.get_env("CD_TEST_CA"))
 client = Csilgen.Generated.CorndogsClient.new(transport)
 
 Csilgen.Generated.CorndogsClient.submit_task(client, %Csilgen.Generated.SubmitTaskRequest{
@@ -649,12 +677,13 @@ EXEOF
 run_zig() {
   have zig || { skip zig "no zig"; return; }
   local w="${WORK}/zig"; mkdir -p "$w"
-  cp "${CLIENTS}"/zig/*.gen.zig "${CLIENTS}/zig/transport.zig" "$w/"   # self-contained: gen files + shipped transport (relative @imports)
+  cp "${CLIENTS}"/zig/*.gen.zig "${CLIENTS}/zig/transport.zig" "${CLIENTS}/zig/corndogs_tls.h" "$w/"   # self-contained: gen files + shipped transport (relative @imports)
   cat >"$w/main.zig" <<'ZIGEOF'
 const std = @import("std");
 const client = @import("client.gen.zig");
 const types = @import("types.gen.zig");
 const transport = @import("transport.zig");
+pub const corndogs_tls = @import("builtin").link_libc;
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -664,7 +693,7 @@ pub fn main() !void {
     const addr = try std.process.getEnvVarOwned(alloc, "CORNDOGS_ADDR");
     defer alloc.free(addr);
 
-    var tr = transport.Transport.connect(alloc, addr) catch |err| {
+    var tr = transport.Transport.connectOptions(alloc, addr, std.posix.getenv("CD_TEST_TOKEN"), std.posix.getenv("CD_TEST_CA")) catch |err| {
         std.debug.print("connect: {}\n", .{err});
         std.process.exit(1);
     };
@@ -759,7 +788,7 @@ pub fn main() !void {
     std.debug.print("ok\n", .{});
 }
 ZIGEOF
-  ( cd "$w" && zig build-exe --name test -Mroot=main.zig && ./test ) >"$w/out.log" 2>&1 && pass zig || { fail zig; sed 's/^/    /' "$w/out.log" | tail -10; }
+  ( cd "$w" && zig build-exe ${CD_TEST_TOKEN:+-lc -lssl -lcrypto -I.} --name test -Mroot=main.zig && ./test ) >"$w/out.log" 2>&1 && pass zig || { fail zig; sed 's/^/    /' "$w/out.log" | tail -10; }
 }
 
 run_ocaml() {
@@ -777,7 +806,7 @@ let error_message = function
 
 let () =
   let addr = Sys.getenv "CORNDOGS_ADDR" in
-  let tr = Transport.connect addr in                      (* our shipped CSIL-RPC/TCP transport *)
+  let tr = Transport.connect ?token_file:(Sys.getenv_opt "CD_TEST_TOKEN") ?ca_file:(Sys.getenv_opt "CD_TEST_CA") addr in                      (* our shipped CSIL-RPC/TCP transport *)
   let client = Transport.client tr in
   let submit_req : Types.submit_task_request =
     { queue = "e2e-ocaml"; current_state = "s"; auto_target_state = "w";
@@ -847,7 +876,7 @@ import { AsyncApiClient, ServiceErrorRefusal } from "corndogs";
 import { TcpTransport } from "corndogs/transport";
 
 async function main() {
-  const tr = new TcpTransport(process.env.CORNDOGS_ADDR!); // our shipped CSIL-RPC/TCP transport
+  const tr = new TcpTransport(process.env.CORNDOGS_ADDR!, {tokenFile: process.env.CD_TEST_TOKEN, caFile: process.env.CD_TEST_CA}); // our shipped CSIL-RPC/TCP transport
   const client = new AsyncApiClient(tr);
   try {
     await client.corndogs.submitTask({
@@ -912,7 +941,9 @@ package csilgen.generated;
 
 public class RpcExample {
     public static void main(String[] args) throws Exception {
-        try (TcpTransport tr = TcpTransport.connect(System.getenv("CORNDOGS_ADDR"))) {
+        String path = System.getenv("CD_TEST_TOKEN");
+        try (TcpTransport tr = new TcpTransport(System.getenv("CORNDOGS_ADDR"), 5000,
+                path == null ? null : java.nio.file.Path.of(path), null)) {
             CorndogsClient client = new CorndogsClient(tr);
             client.submitTask(new SubmitTaskRequest(
                 "e2e-java", "s", "w", -1L, "hi".getBytes(), 0L));
@@ -966,7 +997,7 @@ package community.catalyst.csilgen.generated
 
 fun main() {
     val addr = System.getenv("CORNDOGS_ADDR") ?: error("CORNDOGS_ADDR not set")
-    val tr = TcpTransport(addr)        // shipped CSIL-RPC/TCP transport, with heartbeat
+    val tr = TcpTransport(addr, tokenFile = System.getenv("CD_TEST_TOKEN")?.let { java.io.File(it) })        // shipped CSIL-RPC/TCP transport, with heartbeat
     tr.startHeartbeat()
     val client = CorndogsClient(tr)
 
@@ -1051,7 +1082,7 @@ guard let addr = ProcessInfo.processInfo.environment["CORNDOGS_ADDR"] else {
     print("CORNDOGS_ADDR not set"); exit(1)
 }
 
-let tr = TcpTransport.connect(addr)   // our shipped CSIL-RPC/TCP transport
+let tr = TcpTransport(addr, tokenFile: ProcessInfo.processInfo.environment["CD_TEST_TOKEN"], caFile: ProcessInfo.processInfo.environment["CD_TEST_CA"])   // our shipped CSIL-RPC/TCP transport
 let client = CorndogsClient(transport: tr)
 
 do {
