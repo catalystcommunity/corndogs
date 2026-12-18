@@ -18,7 +18,7 @@ import (
 // restartCluster runs real nodes over localhost TCP on fixed data directories, so
 // a test can stop every node and start it again on its existing storage.
 type restartCluster struct {
-	t         *testing.T
+	t         testing.TB
 	dir       string
 	ids       []string
 	addr      map[string]string
@@ -27,11 +27,12 @@ type restartCluster struct {
 	maxFrame  int
 	resync    string
 	configure func(*Settings)
+	tick      time.Duration
 }
 
-func newRestartCluster(t *testing.T) *restartCluster {
+func newRestartCluster(t testing.TB) *restartCluster {
 	c := &restartCluster{
-		t: t, dir: t.TempDir(), ids: []string{"n1", "n2", "n3"},
+		t: t, tick: 10 * time.Millisecond, dir: t.TempDir(), ids: []string{"n1", "n2", "n3"},
 		addr:  map[string]string{},
 		nodes: map[string]*liveNode{}, stops: map[string]func(){},
 	}
@@ -66,7 +67,7 @@ func (c *restartCluster) start(id string) {
 	s.ResyncOnBoot = c.resync == id
 	rep, err := Build(s, st, filepath.Join(c.dir, id), tr, seedFromID(id))
 	require.NoError(t, err)
-	eng := NewEngine(rep, s, 10*time.Millisecond)
+	eng := NewEngine(rep, s, c.tick)
 	tr.Bind(eng)
 	go eng.Run()
 	require.Eventually(t, func() bool { return tr.Start() == nil }, 5*time.Second, 50*time.Millisecond, "listen %s", id)

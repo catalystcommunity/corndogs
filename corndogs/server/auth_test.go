@@ -208,6 +208,10 @@ func TestAuthenticatedTLS(t *testing.T) {
 }
 
 func TestAuthStartupAndPolling(t *testing.T) {
+	// Each simulated server start has its own metrics registry.
+	previous := prometheus.DefaultRegisterer
+	defer func() { prometheus.DefaultRegisterer = previous }()
+	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 	t.Setenv("CORNDOGS_AUTH_TOKEN_FILE", "")
 	t.Setenv("CORNDOGS_ALLOW_INSECURE_AUTH", "false")
 	a, stop, err := startAuthentication(false)
@@ -223,6 +227,7 @@ func TestAuthStartupAndPolling(t *testing.T) {
 	_, _, err = startAuthentication(false)
 	require.ErrorContains(t, err, "requires RPC TLS")
 	t.Setenv("CORNDOGS_ALLOW_INSECURE_AUTH", "true")
+	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 	a, stop, err = startAuthentication(false)
 	require.NoError(t, err)
 	defer stop()

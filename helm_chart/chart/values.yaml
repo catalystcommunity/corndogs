@@ -206,6 +206,10 @@ storage:
   file:
     # dir       : where the embedded data file lives (a PVC is mounted here).
     dir: /data
+    # Allow 15 minutes to rebuild the list of free pages on a cold volume.
+    startupProbe:
+      periodSeconds: 10
+      failureThreshold: 90
     # auditDir  : where the append-only audit log is written. Empty => same as
     #             dir. Set to a separate path (with persistence.audit.enabled)
     #             to put the audit log on its own volume.

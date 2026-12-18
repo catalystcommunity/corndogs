@@ -186,6 +186,14 @@ spec:
               protocol: TCP
           # Liveness: the RPC listener accepts TCP. Readiness: the HTTP health
           # endpoint (on the ops port, never the RPC port).
+          {{- if eq .Values.storage.backend "file" }}
+          {{- $startup := .Values.storage.file.startupProbe | default dict }}
+          startupProbe:
+            tcpSocket:
+              port: corndogsrpc
+            periodSeconds: {{ $startup.periodSeconds | default 10 }}
+            failureThreshold: {{ $startup.failureThreshold | default 90 }}
+          {{- end }}
           livenessProbe:
             tcpSocket:
               port: corndogsrpc

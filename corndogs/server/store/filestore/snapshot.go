@@ -20,7 +20,7 @@ func (s *BoltStore) CompactSnapshot(txBytes int64) (file *os.File, size, lsn, ep
 			os.Remove(f.Name())
 		}
 	}()
-	dst, err := bolt.Open(f.Name(), 0600, &bolt.Options{NoSync: true})
+	dst, err := bolt.Open(f.Name(), 0600, boltOptions(true))
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -70,7 +70,7 @@ func (s *BoltStore) compactLive(src *bolt.DB) (*bolt.DB, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	dst, err := bolt.Open(f.Name(), 0600, &bolt.Options{NoSync: true})
+	dst, err := bolt.Open(f.Name(), 0600, boltOptions(true))
 	if err != nil {
 		return nil, err
 	}

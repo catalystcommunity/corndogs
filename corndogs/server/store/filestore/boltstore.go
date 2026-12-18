@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -148,7 +149,7 @@ func (s *BoltStore) installRestore(lsn uint64, epoch *uint64) error {
 	dbPath := filepath.Join(s.cfg.DataDir, "corndogs.bolt")
 	tmpPath := dbPath + ".restore"
 	// Validate the snapshot opens as bbolt before we throw away the live db.
-	check, err := bolt.Open(tmpPath, 0o600, bolt.DefaultOptions)
+	check, err := bolt.Open(tmpPath, 0o600, boltOptions(false))
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("restore: snapshot is not a valid bolt db: %w", err)
@@ -181,8 +182,7 @@ func (s *BoltStore) installRestore(lsn uint64, epoch *uint64) error {
 		return err
 	}
 
-	opts := *bolt.DefaultOptions
-	opts.NoSync = s.cfg.Sync == SyncInterval || s.cfg.Sync == SyncNever
+	opts := boltOptions(s.cfg.Sync == SyncInterval || s.cfg.Sync == SyncNever)
 
 	if err := s.db.Close(); err != nil {
 		return err
@@ -191,13 +191,13 @@ func (s *BoltStore) installRestore(lsn uint64, epoch *uint64) error {
 		// The rename failed, so the original db is still at dbPath. Reopen it so we
 		// don't leave the store holding a closed handle (which would brick the node
 		// on every subsequent op); surface the rename error to the caller.
-		if db, oerr := bolt.Open(dbPath, 0o600, &opts); oerr == nil {
+		if db, oerr := bolt.Open(dbPath, 0o600, opts); oerr == nil {
 			s.db = db
 		}
 		return err
 	}
 	// The snapshot (validated above) is now at dbPath; reopen it as the live db.
-	db, err := bolt.Open(dbPath, 0o600, &opts)
+	db, err := bolt.Open(dbPath, 0o600, opts)
 	if err != nil {
 		return fmt.Errorf("restore: reopen after swap failed: %w", err)
 	}
@@ -235,7 +235,7 @@ func (s *BoltStore) ApplyReplicated(b MutationBatch) error {
 	if b.LSN != s.replLSN+1 {
 		return fmt.Errorf("filestore: non-contiguous replicated batch LSN %d (have %d)", b.LSN, s.replLSN)
 	}
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := update(s.db, func(tx *bolt.Tx) error {
 		if err := applyBatch(tx, b); err != nil {
 			return err
 		}
@@ -260,19 +260,37 @@ func (s *BoltStore) ApplyReplicated(b MutationBatch) error {
 	return nil
 }
 
+// Rebuild free pages on open so commit cost does not grow with the backlog
+// already drained. NoSync remains an independent durability choice.
+func boltOptions(noSync bool) *bolt.Options {
+	opts := *bolt.DefaultOptions
+	opts.NoFreelistSync = true
+	opts.FreelistType = bolt.FreelistMapType
+	opts.NoSync = noSync
+	return &opts
+}
+
+// A callback can return errUnchanged only before its first mutation.
+var errUnchanged = errors.New("filestore: no changes")
+
 // write routes a write transaction through the group committer when enabled,
 // otherwise commits it directly. Either way it returns only after the write is
 // committed (and, except in never/interval modes, durably fsync'd).
 func (s *BoltStore) write(fn func(tx *bolt.Tx) error) error {
+	var err error
 	if s.replSink != nil {
 		// Capture-enabled (clustered leader) writes take the direct path so the batch
 		// is published synchronously on this goroutine — see EnableReplication.
-		return s.writeCapturing(fn)
+		err = s.writeCapturing(fn)
+	} else if s.committer != nil {
+		err = s.committer.submit(fn)
+	} else {
+		err = update(s.db, fn)
 	}
-	if s.committer != nil {
-		return s.committer.submit(fn)
+	if err == errUnchanged {
+		return nil
 	}
-	return s.db.Update(fn)
+	return err
 }
 
 // writeCapturing runs one write while recording its physical mutations, then
@@ -288,12 +306,12 @@ func (s *BoltStore) writeCapturing(fn func(tx *bolt.Tx) error) error {
 	if s.replTag != nil {
 		tag = s.replTag()
 	}
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := update(s.db, func(tx *bolt.Tx) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
 		if len(s.cap.muts) == 0 {
-			return nil
+			return errUnchanged
 		}
 		if err := journalBatch(tx, MutationBatch{LSN: lsn, Epoch: tag, Mutations: s.cap.muts}); err != nil {
 			return err
@@ -324,14 +342,13 @@ func (s *BoltStore) Initialize() (func(), error) {
 		return nil, err
 	}
 	// The live file lock below makes scratch cleanup exclusive.
-	opts := *bolt.DefaultOptions
+	opts := boltOptions(s.cfg.Sync == SyncInterval || s.cfg.Sync == SyncNever)
 	// bbolt has no built-in periodic sync; it only knows fsync-every-commit
 	// (NoSync=false) or never (NoSync=true). So "always" and "group" both keep
 	// the default per-commit fsync (group just commits many writes per txn),
 	// while "interval" and "never" disable it — "interval" then re-adds
 	// durability via a background db.Sync() ticker below.
-	opts.NoSync = s.cfg.Sync == SyncInterval || s.cfg.Sync == SyncNever
-	db, err := bolt.Open(filepath.Join(s.cfg.DataDir, "corndogs.bolt"), 0o600, &opts)
+	db, err := bolt.Open(filepath.Join(s.cfg.DataDir, "corndogs.bolt"), 0o600, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -625,7 +642,7 @@ func (s *BoltStore) GetNextTask(ctx context.Context, req *api.GetNextTaskRequest
 		prefix := taskPrefix(req.Queue, req.CurrentState)
 		k, v := c.Seek(prefix)
 		if k == nil || !bytes.HasPrefix(k, prefix) {
-			return nil // no task available
+			return errUnchanged // no task available
 		}
 		var t Task
 		if err := json.Unmarshal(v, &t); err != nil {
@@ -689,7 +706,7 @@ func (s *BoltStore) GetNextTaskGroup(ctx context.Context, req *api.GetNextTaskGr
 			}
 		}
 		if best == nil {
-			return nil // no task available in any queue
+			return errUnchanged // no task available in any queue
 		}
 		payload, err := loadPayload(tx, best.UUID)
 		if err != nil {
@@ -731,8 +748,11 @@ func (s *BoltStore) UpdateTask(ctx context.Context, req *api.UpdateTaskRequest) 
 	var out *api.Task
 	err := s.write(func(tx *bolt.Tx) error {
 		t, err := loadByUUID(tx, req.Uuid)
-		if err != nil || t == nil {
+		if err != nil {
 			return err
+		}
+		if t == nil {
+			return errUnchanged
 		}
 		if t.Guarded {
 			return errLegacyOnGuarded("UpdateTask", t.UUID)
@@ -775,8 +795,11 @@ func (s *BoltStore) archiveAndDelete(id, terminalState, op string) (*api.Task, e
 	var out *api.Task
 	err := s.write(func(tx *bolt.Tx) error {
 		t, err := loadByUUID(tx, id)
-		if err != nil || t == nil {
+		if err != nil {
 			return err
+		}
+		if t == nil {
+			return errUnchanged
 		}
 		if t.Guarded {
 			return errLegacyOnGuarded(legacyOpName(op), t.UUID)
@@ -866,6 +889,9 @@ func (s *BoltStore) CleanUpTimedOut(ctx context.Context, req *api.CleanUpTimedOu
 				continue
 			}
 			expired = append(expired, t)
+		}
+		if len(expired) == 0 {
+			return errUnchanged
 		}
 		for i := range expired {
 			t := expired[i]

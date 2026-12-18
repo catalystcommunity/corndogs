@@ -7,14 +7,22 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/clustering"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/csilrpc"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
+	"github.com/prometheus/client_golang/prometheus"
 	zlog "github.com/rs/zerolog/log"
 )
+
+var rpcDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	Namespace: config.PrometheusNamespace, Name: "rpc_duration_seconds",
+	Help:    "Handler duration for known RPC methods, including decode and reply encoding.",
+	Buckets: prometheus.ExponentialBuckets(.00005, 2, 21),
+}, []string{"method"})
 
 // Requests on one connection run concurrently so that one slow operation does
 // not block other multiplexed requests. A mutex keeps response frames intact.
@@ -141,6 +149,10 @@ func dispatchRPC(ctx context.Context, routes map[string]rpcHandlerFunc, req *csi
 	route, ok := routes[req.Op]
 	if !ok {
 		return csilrpc.Transport(csilrpc.StatusUnknownServiceOrOp, "unknown op: "+req.Op)
+	}
+	if config.PrometheusEnabled {
+		start := time.Now()
+		defer func() { rpcDuration.WithLabelValues(req.Op).Observe(time.Since(start).Seconds()) }()
 	}
 	// Store methods panic on internal failure; recover so one bad call doesn't drop
 	// the whole connection.

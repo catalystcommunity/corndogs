@@ -143,11 +143,15 @@ func run() error {
 	if config.PrometheusEnabled {
 		metrics.StartMetricsEndpoint(opsListenOn) // /metrics + /healthz on the ops port
 		metrics.InitializeMetrics()
+		prometheus.MustRegister(rpcDuration)
 		if config.PrometheusQueueSizeEnabled {
 			metrics.StartQueueSizeMetric(config.PrometheusQueueSizeInterval, config.PrometheusMetricQueryTimeout)
 		}
 		if cs, ok := store.AppStore.(*clustering.ClusteredStore); ok {
 			metrics.StartClusterMetrics(cs.Engine())
+			metrics.StartBoltMetrics(cs.LocalBolt())
+		} else if bs, ok := store.AppStore.(*filestore.BoltStore); ok {
+			metrics.StartBoltMetrics(bs)
 		}
 	} else {
 		go func() {

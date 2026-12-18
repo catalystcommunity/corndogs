@@ -5,7 +5,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CatalystCommunity/corndogs/corndogs/server/config"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/logging"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // ErrNotLeader lets the RPC layer return a leader redirect.
@@ -64,7 +66,24 @@ type proposal struct {
 	done chan error
 }
 
+// ProposalDepth counts queued requests, excluding requests waiting for quorum.
+func (e *Engine) ProposalDepth() int { return len(e.proposals) }
+
+var QuorumWait = prometheus.NewHistogram(prometheus.HistogramOpts{
+	Namespace: config.PrometheusNamespace, Name: "cluster_quorum_wait_duration_seconds",
+	Help:    "Time from local proposal completion to quorum, timeout or leadership loss.",
+	Buckets: prometheus.ExponentialBuckets(.00005, 2, 21),
+})
+
+func (w commitWaiter) finish(err error) {
+	if !w.start.IsZero() {
+		QuorumWait.Observe(time.Since(w.start).Seconds())
+	}
+	w.done <- err
+}
+
 type commitWaiter struct {
+	start    time.Time
 	lsn      uint64
 	deadline int64
 	done     chan error
@@ -181,7 +200,12 @@ func (e *Engine) handleProposal(p proposal) {
 	// A proposal without its own write (a replayed receipt or a leader read)
 	// can report data that an earlier write applied but has not committed yet.
 	// It waits for that write, so the caller never sees an uncommitted result.
+	var start time.Time
+	if config.PrometheusEnabled {
+		start = time.Now()
+	}
 	e.waiters = append(e.waiters, commitWaiter{
+		start:    start,
 		lsn:      lsn,
 		deadline: e.now + e.commitTimeoutTicks(),
 		done:     p.done,
@@ -215,12 +239,12 @@ func (e *Engine) afterStep() {
 	for _, w := range e.waiters {
 		switch {
 		case e.rep.IsLeader() && committed >= w.lsn:
-			w.done <- nil
+			w.finish(nil)
 		case e.now >= w.deadline || !e.rep.IsLeader():
 			// Timed out, or we lost leadership before committing → the client must
 			// retry (against the new leader).
 			e.refusals["commit_timeout"]++
-			w.done <- ErrCommitTimeout
+			w.finish(ErrCommitTimeout)
 		default:
 			kept = append(kept, w)
 		}
@@ -232,7 +256,7 @@ func (e *Engine) afterStep() {
 
 func (e *Engine) failAllWaiters(err error) {
 	for _, w := range e.waiters {
-		w.done <- err
+		w.finish(err)
 	}
 	e.waiters = nil
 }
