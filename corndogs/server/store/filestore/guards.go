@@ -227,7 +227,7 @@ func (s *BoltStore) SubmitKeyedTask(ctx context.Context, req *api.SubmitKeyedTas
 				return err
 			}
 			out = &api.SubmitKeyedTaskResponse{Receipt: *prev.receipt(), Replayed: true, Task: view}
-			return nil
+			return errUnchanged
 		}
 		id, err := uuid.NewRandom()
 		if err != nil {
@@ -334,11 +334,14 @@ func (s *BoltStore) ClaimGuardedTask(ctx context.Context, req *api.ClaimGuardedT
 			}
 			out.Delivery = &api.GuardedDelivery{Task: *toGuardedTask(t), Payload: payload}
 			out.Replayed = true
-			return nil
+			return errUnchanged
 		}
 		best, err := bestHead(tx, req.Queues, req.CurrentState, bucketTasks, bucketGuarded)
-		if err != nil || best == nil {
+		if err != nil {
 			return err
+		}
+		if best == nil {
+			return errUnchanged
 		}
 		payload, err := loadPayload(tx, best.UUID)
 		if err != nil {
@@ -438,7 +441,7 @@ func (s *BoltStore) UpdateGuardedTask(ctx context.Context, req *api.UpdateGuarde
 		}
 		if rec != nil {
 			out = &api.UpdateGuardedTaskResponse{Task: *rec.Result.view(), Replayed: true}
-			return nil
+			return errUnchanged
 		}
 		t, err := checkGuard(tx, req.Uuid, req.Queue, req.ExpectedRevision, req.ExpectedState)
 		if err != nil {
@@ -497,7 +500,7 @@ func (s *BoltStore) FinishGuardedTask(ctx context.Context, req *api.CompleteGuar
 		}
 		if rec != nil {
 			out = &api.CompleteGuardedTaskResponse{Task: *rec.Result.view(), Replayed: true}
-			return nil
+			return errUnchanged
 		}
 		t, err := checkGuard(tx, req.Uuid, req.Queue, req.ExpectedRevision, req.ExpectedState)
 		if err != nil {
@@ -591,6 +594,9 @@ func (s *BoltStore) PurgeExpiredReceipts(ctx context.Context, now int64, limit i
 			}
 			expired = append(expired, entry{index: bytes.Clone(k), id: bytes.Clone(k[9:]), kind: k[8], expiresAt: at})
 		}
+		if len(expired) == 0 {
+			return errUnchanged
+		}
 		for _, e := range expired {
 			bucket := bucketOperations
 			if e.kind == receiptSubmission {
@@ -655,6 +661,9 @@ func (s *BoltStore) PurgeArchivedTasks(ctx context.Context, cutoff int64, limit 
 				break
 			}
 			keys = append(keys, bytes.Clone(k))
+		}
+		if len(keys) == 0 {
+			return errUnchanged
 		}
 		for _, key := range keys {
 			id := key[8:]

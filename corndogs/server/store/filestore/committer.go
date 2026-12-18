@@ -81,14 +81,19 @@ func (c *committer) run() {
 		// commits the successful ops. Our op funcs never mutate before a possible
 		// error (they read/marshal first), so a failing op leaves no partial state.
 		errs := make([]error, len(batch))
-		commitErr := c.db.Update(func(tx *bolt.Tx) error {
+		commitErr := update(c.db, func(tx *bolt.Tx) error {
+			changed := false
 			for i := range batch {
 				errs[i] = batch[i].fn(tx)
+				changed = changed || errs[i] == nil
+			}
+			if !changed {
+				return errUnchanged
 			}
 			return nil
 		})
 		for i := range batch {
-			if commitErr != nil {
+			if commitErr != nil && commitErr != errUnchanged {
 				batch[i].res <- commitErr
 			} else {
 				batch[i].res <- errs[i]

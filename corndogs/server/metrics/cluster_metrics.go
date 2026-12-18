@@ -17,6 +17,7 @@ func newClusterCollector(engine *clustering.Engine) *clusterCollector {
 		labels := append([]string{"node_id"}, extra...)
 		c.desc[name] = prometheus.NewDesc(prometheus.BuildFQName(config.PrometheusNamespace, "cluster", name), help, labels, nil)
 	}
+	add("proposal_queue_depth", "Pending proposals in the engine input queue.")
 	add("is_leader", "1 when this node leads.")
 	add("epoch", "Current election term.")
 	add("applied_lsn", "Last local replication position.")
@@ -50,6 +51,7 @@ func (c *clusterCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	const gauge = prometheus.GaugeValue
 	const counter = prometheus.CounterValue
+	emit("proposal_queue_depth", gauge, uint64(c.engine.ProposalDepth()))
 	emit("is_leader", gauge, boolValue(s.IsLeader))
 	emit("can_commit", gauge, boolValue(s.CanCommit))
 	emit("epoch", gauge, s.Epoch)
@@ -94,5 +96,5 @@ func boolValue(b bool) uint64 {
 // StartClusterMetrics registers a collector that reads one consistent engine
 // view per scrape. Counters include events that occurred between scrapes.
 func StartClusterMetrics(engine *clustering.Engine) {
-	prometheus.MustRegister(newClusterCollector(engine))
+	prometheus.MustRegister(newClusterCollector(engine), clustering.QuorumWait)
 }

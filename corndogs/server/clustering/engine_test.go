@@ -120,7 +120,7 @@ func TestLiveClusterOverTCP(t *testing.T) {
 	}), "new leader should accept writes")
 }
 
-func waitTCPLeader(t *testing.T, nodes map[string]*liveNode, ids []string, d time.Duration) string {
+func waitTCPLeader(t testing.TB, nodes map[string]*liveNode, ids []string, d time.Duration) string {
 	t.Helper()
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
@@ -141,7 +141,7 @@ func waitTCPLeader(t *testing.T, nodes map[string]*liveNode, ids []string, d tim
 	return ""
 }
 
-func reservePeerAddresses(t *testing.T, ids []string) map[string]string {
+func reservePeerAddresses(t testing.TB, ids []string) map[string]string {
 	t.Helper()
 	addr := map[string]string{}
 	for _, id := range ids {

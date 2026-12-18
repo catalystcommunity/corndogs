@@ -79,6 +79,50 @@ in a separate bbolt bucket. A deadline index supports timeout cleanup. On
 startup, Corndogs migrates old task records that contain JSON payload fields.
 The migration uses atomic batches and can continue after a restart.
 
+At each open, bbolt reads the database to find free pages. It keeps the
+list in memory. This prevents a write of the full list at each commit.
+The sync setting still controls the durability of task data.
+
+Measure the start time with a cold cache on the target volume. Allow time
+and memory for the scan on each node. The Helm chart gives the file backend
+15 minutes to start. To change this time, set
+`storage.file.startupProbe.periodSeconds` and
+`storage.file.startupProbe.failureThreshold`. The product of these values
+gives the approximate time limit in seconds. Set the deployment timeout
+to allow for this period.
+
+### File store performance
+
+Set `PROMETHEUS_ENABLED=true` to get these metrics from `/metrics`.
+The table uses the default namespace.
+
+| Metric | Measurement |
+| --- | --- |
+| `corndogs_bolt_free_pages`, `corndogs_bolt_pending_pages` | Pages available for reuse and pages that await release |
+| `corndogs_bolt_free_alloc_bytes`, `corndogs_bolt_freelist_inuse_bytes` | Space in free and pending pages and size of the free page list |
+| `corndogs_bolt_file_bytes` | Size of the live database file |
+| `corndogs_bolt_write_seconds_total`, `corndogs_bolt_spill_seconds_total` | Total bbolt write time and spill time since the last open |
+| `corndogs_bolt_commit_duration_seconds` | Time to commit after the store finishes its changes |
+| `corndogs_rpc_duration_seconds` | Time in the RPC handler by method |
+| `corndogs_cluster_proposal_queue_depth` | Requests in the engine input queue |
+| `corndogs_cluster_quorum_wait_duration_seconds` | Time in the quorum wait queue, including failed waits |
+
+To test a large queue, use a temporary directory with space for three
+databases and their replication logs. Allow at least 60 GiB for the test.
+Run this command from the `corndogs` Go module.
+
+```sh
+TMPDIR=/path/to/volume FILESTORE_BENCH=1 go test ./server/clustering \
+  -run '^$' -bench '^BenchmarkClusterDrain$' -benchtime=1x -timeout=0 -v
+```
+
+The test submits 500,000 tasks with 10 KiB payloads. Then 32 workers claim
+and complete the tasks through the cluster store. The three nodes use TCP.
+Set `CORNDOGS_DRAIN_TASKS` to use fewer tasks. Each interval shows the
+leader commit rate and the mean number of bytes per commit. The byte count
+includes allocated pages and one metadata page per commit. It excludes
+replication logs and file system overhead.
+
 ### Configuration
 
 | Env var | Default | Meaning |

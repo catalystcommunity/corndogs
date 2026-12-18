@@ -7,6 +7,7 @@ import (
 
 	api "github.com/CatalystCommunity/corndogs/clients/corndogs"
 	"github.com/CatalystCommunity/corndogs/corndogs/server/store"
+	"github.com/CatalystCommunity/corndogs/corndogs/server/store/filestore"
 )
 
 // ClusteredStore sends writes through the leader and serves reads from the local
@@ -20,6 +21,12 @@ type ClusteredStore struct {
 
 func NewClusteredStore(local store.Store, engine *Engine, transport *TCPTransport, localCleanup func()) *ClusteredStore {
 	return &ClusteredStore{local: local, engine: engine, transport: transport, localCleanup: localCleanup}
+}
+
+// LocalBolt exposes the local file backend for metrics.
+func (c *ClusteredStore) LocalBolt() *filestore.BoltStore {
+	local, _ := c.local.(*filestore.BoltStore)
+	return local
 }
 
 // Engine exposes the engine (for metrics polling).
